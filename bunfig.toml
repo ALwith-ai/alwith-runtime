@@ -19,9 +19,17 @@ ignorePatterns = [
   "package.json",
 ]
 
+[fmt.sortTailwindcss]
+
 [lint]
 typeAware = true
+typeCheck = true
 ignorePatterns = [
+  "**/build/**",
+  "**/coverage/**",
+  "Vendor/**",
+  "vendor/**",
+  "**/src-tauri/gen/**",
   "**/dist/**",
   "**/node_modules/**",
   "**/target/**",
