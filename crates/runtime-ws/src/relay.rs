@@ -7,9 +7,9 @@
 //! serving machine presents its own certificate, the other trusts it by its fingerprint and says its token
 //! inside. The relay reads none of it, keeps nothing, and lets nobody in.
 //!
-//! The relay does not ask a machine to prove the fingerprint it stands under. One that stands under another's
-//! gets connections it cannot answer: it presents no certificate with that fingerprint, so nothing is read or
-//! said, and the machine it stands in for is not reached through this relay meanwhile.
+//! A machine stands under a fingerprint once it has shown the relay the certificate with that fingerprint and
+//! signed, with the key of that certificate, a word the relay made up for the occasion. So nobody stands in
+//! the place of a machine whose key it does not hold.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,8 +23,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -60,6 +62,46 @@ struct Connection {
     connection: String,
 }
 
+/// What a machine signs to stand here: the relay's word, under a name nothing else signs under.
+pub(crate) fn challenge(word: &str) -> Vec<u8> {
+    format!("alwith-relay-v1 stand {word}").into_bytes()
+}
+
+/// The schemes a machine's key signs with, as they are named between a machine and the relay.
+pub(crate) const SCHEMES: [(rustls::SignatureScheme, &str); 3] = [
+    (rustls::SignatureScheme::ECDSA_NISTP256_SHA256, "ecdsa-p256-sha256"),
+    (rustls::SignatureScheme::ECDSA_NISTP384_SHA384, "ecdsa-p384-sha384"),
+    (rustls::SignatureScheme::ED25519, "ed25519"),
+];
+
+/// What a machine answers the relay's word with, all of it in hex but the scheme.
+#[derive(Deserialize)]
+struct Proof {
+    certificate: String,
+    scheme: String,
+    signature: String,
+}
+
+/// Whether `answer` shows the certificate with the fingerprint `machine` and the relay's word signed by its key.
+fn proven(machine: &str, word: &str, answer: &str) -> bool {
+    let Ok(proof) = serde_json::from_str::<Proof>(answer) else { return false };
+    let (Ok(certificate), Ok(signature)) = (hex::decode(&proof.certificate), hex::decode(&proof.signature)) else {
+        return false;
+    };
+    if hex::encode(Sha256::digest(&certificate)) != machine {
+        return false;
+    }
+    let algorithm = match proof.scheme.as_str() {
+        "ecdsa-p256-sha256" => webpki::aws_lc_rs::ECDSA_P256_SHA256,
+        "ecdsa-p384-sha384" => webpki::aws_lc_rs::ECDSA_P384_SHA384,
+        "ed25519" => webpki::aws_lc_rs::ED25519,
+        _ => return false,
+    };
+    let certificate = CertificateDer::from(certificate);
+    webpki::EndEntityCert::try_from(&certificate)
+        .is_ok_and(|certificate| certificate.verify_signature(algorithm, &challenge(word), &signature).is_ok())
+}
+
 /// The relay's routes. A machine that stands here and says nothing for `silent` is taken to be gone.
 pub fn relay_router(silent: Duration) -> Router {
     Router::new()
@@ -74,11 +116,28 @@ async fn host(
     ws: WebSocketUpgrade, Query(Machine { machine }): Query<Machine>, State(relay): State<Relay>,
 ) -> Response {
     ws.on_upgrade(move |socket| async move {
+        let (mut sink, mut stream) = socket.split();
+        let word = uuid::Uuid::new_v4().simple().to_string();
+        if sink.send(Message::Text(json!({ "prove": word }).to_string().into())).await.is_err() {
+            return;
+        }
+        let answered = tokio::time::timeout(MEET, async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(Message::Text(answer))) => break proven(&machine, &word, &answer),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => break false,
+                }
+            }
+        });
+        if !matches!(answered.await, Ok(true)) {
+            log::warn!("relay: {machine} was not proven");
+            return;
+        }
         let (tell, mut told) = mpsc::unbounded_channel::<String>();
         let turn = relay.turns.fetch_add(1, Ordering::Relaxed);
         relay.hosts.lock().unwrap().insert(machine.clone(), (turn, tell));
         log::info!("relay: {machine} stands");
-        let (mut sink, mut stream) = socket.split();
         let mut heard = Instant::now();
         loop {
             tokio::select! {
@@ -204,10 +263,12 @@ pub(crate) async fn join_relay(relay: &str, machine: &str) -> std::io::Result<Du
 }
 
 /// Stands at `relay` as the machine with this fingerprint, for as long as the future is polled, and gives
-/// `arrived` each connection that comes for it. It says it is there every `keepalive`, and comes again after
-/// `retry` when the relay is not reached or goes silent.
+/// `arrived` each connection that comes for it. `prove` answers the relay's word with the machine's certificate
+/// and signature. It says it is there every `keepalive`, and comes again after `retry` when the relay is not
+/// reached or goes silent.
 pub(crate) async fn stand(
     relay: String, machine: String, keepalive: Duration, retry: Duration,
+    prove: impl Fn(&str) -> Result<Value, String> + Send + 'static,
     arrived: impl Fn(DuplexStream) + Clone + Send + 'static,
 ) {
     loop {
@@ -227,8 +288,18 @@ pub(crate) async fn stand(
                         message = stream.next() => match message {
                             Some(Ok(tungstenite::Message::Text(told))) => {
                                 heard = Instant::now();
-                                let connection = serde_json::from_str::<Value>(&told).ok().and_then(|told| Some(told.get("connection")?.as_str()?.to_string()));
-                                let Some(connection) = connection else { continue };
+                                let Ok(told) = serde_json::from_str::<Value>(&told) else { continue };
+                                if let Some(word) = told.get("prove").and_then(Value::as_str) {
+                                    let proof = match prove(word) {
+                                        Ok(proof) => proof,
+                                        Err(error) => return log::error!("relay {relay}: {error}"),
+                                    };
+                                    if sink.send(tungstenite::Message::Text(proof.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                let Some(connection) = told.get("connection").and_then(Value::as_str) else { continue };
                                 let (url, arrived) = (format!("{relay}/v1/accept?connection={connection}"), arrived.clone());
                                 tokio::spawn(async move {
                                     match meet(url).await {

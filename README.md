@@ -124,7 +124,7 @@ Two machines that do not reach each other, a phone away from the desktop's netwo
 RELAY_ADDRESS=0.0.0.0:8788 cargo run -p alwith-relay
 ```
 
-It speaks plain WebSocket, for a gateway in front of it to give it a certificate. It does not ask a machine to prove the fingerprint it stands under: one that stands under another's cannot answer for it, and only keeps that machine from being met there.
+It speaks plain WebSocket, for a gateway in front of it to give it a certificate. A machine stands under a fingerprint only after it has shown the certificate with that fingerprint and signed the relay's word with its key, so nobody stands in the place of a machine whose key it does not hold.
 
 ### A sandbox
 

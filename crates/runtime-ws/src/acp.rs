@@ -177,9 +177,17 @@ impl AcpEntry {
     ) -> Result<impl Future<Output = ()> + Send + 'static, String> {
         let (acceptor, fingerprint) = (identity.acceptor()?, identity.fingerprint()?);
         let router = self.router();
-        Ok(crate::relay::stand(relay, fingerprint, ACP_KEEPALIVE, LINK_RETRY, move |stream| {
-            tokio::spawn(secured(acceptor.clone(), router.clone(), stream));
-        }))
+        // Signed once here, so that a key the relay could not check is said before anything stands.
+        identity.proof("")?;
+        let identity = identity.clone();
+        Ok(crate::relay::stand(
+            relay,
+            fingerprint,
+            ACP_KEEPALIVE,
+            LINK_RETRY,
+            move |word| identity.proof(word),
+            move |stream| drop(tokio::spawn(secured(acceptor.clone(), router.clone(), stream))),
+        ))
     }
 }
 
@@ -223,6 +231,23 @@ impl AcpIdentity {
     /// What the other side checks the certificate against: its SHA-256, in hex.
     pub fn fingerprint(&self) -> Result<String, String> {
         Ok(hex::encode(Sha256::digest(self.certificate()?)))
+    }
+
+    /// What a relay is answered with when it asks this machine to prove the fingerprint it stands under: the
+    /// certificate, and the relay's word signed with its key.
+    fn proof(&self, word: &str) -> Result<Value, String> {
+        let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes()).map_err(|error| format!("key: {error}"))?;
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|error| format!("key: {error}"))?;
+        let (signer, scheme) = crate::relay::SCHEMES
+            .iter()
+            .find_map(|(scheme, name)| Some((key.choose_scheme(&[*scheme])?, name)))
+            .ok_or("key: it signs with no scheme a relay checks")?;
+        let signature = signer.sign(&crate::relay::challenge(word)).map_err(|error| format!("key: {error}"))?;
+        Ok(serde_json::json!({
+            "certificate": hex::encode(self.certificate()?),
+            "scheme": scheme,
+            "signature": hex::encode(signature),
+        }))
     }
 
     fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor, String> {
@@ -889,9 +914,36 @@ mod tests {
                 .is_err()
         );
         assert!(
-            dial_ws(url, "word".into(), Some(pinned(&other).unwrap()), met(&other), ACP_KEEPALIVE)().await.is_err()
+            dial_ws(url.clone(), "word".into(), Some(pinned(&other).unwrap()), met(&other), ACP_KEEPALIVE)()
+                .await
+                .is_err()
         );
         standing.abort();
+
+        // Nobody stands in this machine's place without its key: one that shows its certificate and signs
+        // with another key is not let stand, so the machine is not met there any more.
+        while
+            dial_ws(url.clone(), "word".into(), Some(pinned(&fingerprint).unwrap()), met(&fingerprint), ACP_KEEPALIVE)()
+                .await
+                .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+        let forged =
+            AcpIdentity { certificate: identity.certificate.clone(), key: AcpIdentity::generate().unwrap().key };
+        let (stood, _) =
+            tokio_tungstenite::connect_async(format!("{relay}/v1/host?machine={fingerprint}")).await.unwrap();
+        let (mut sink, mut stream) = stood.split();
+        let Some(Ok(tungstenite::Message::Text(asked))) = stream.next().await else { panic!("the relay asks first") };
+        let word = serde_json::from_str::<Value>(&asked).unwrap()["prove"].as_str().unwrap().to_string();
+        sink.send(tungstenite::Message::Text(forged.proof(&word).unwrap().to_string().into())).await.unwrap();
+        // The relay ends the connection, and knows no such machine.
+        while let Some(Ok(_)) = stream.next().await {}
+        assert!(
+            dial_ws(url, "word".into(), Some(pinned(&fingerprint).unwrap()), met(&fingerprint), ACP_KEEPALIVE)()
+                .await
+                .is_err()
+        );
     }
 
     // A connection whose other side has gone silent is given up; one that answers is kept.
