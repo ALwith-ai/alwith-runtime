@@ -5,13 +5,16 @@ use serde_json::Value;
 mod attention;
 mod framing;
 mod journal;
+mod link;
 pub use framing::{
     MAX_BUFFERED_BYTES, MAX_MESSAGE_BYTES, OversizedEnvelope, ProtocolFrame, ProtocolLines, oversized_envelope,
     protocol_lines,
 };
 mod port_scanner;
 pub mod process;
+mod resume;
 mod runtime;
+mod serve;
 
 pub use alwith_runtime_protocol::{
     AgentMetadata, AttachInfo, FrameDirection, PendingAgentRequest, ResponseError, RunState, RuntimeEvent,
@@ -19,10 +22,15 @@ pub use alwith_runtime_protocol::{
 };
 pub use attention::{AttentionStore, ProcessLease, RUNTIME_RESTARTED};
 pub use journal::{Journal, JournalOp, SESSION_JOURNAL_MAX_BYTES};
+pub use link::AgentStream;
+pub use resume::{
+    LINK_ABANDONED_AFTER, LINK_OUTBOX_BYTES, LINK_RETRY, LinkDial, LinkHost, LinkReader, LinkWriter, dial_link,
+};
 pub use runtime::{
-    AgentSnapshot, Runtime, RuntimeEventSink, SESSION_EVENTS_PAGE, default_attention_root,
+    AcpOutcome, AgentSnapshot, Runtime, RuntimeEventSink, SESSION_EVENTS_PAGE, default_attention_root,
     default_journal_root,
 };
+pub use serve::{ATTENTION_SESSION_METHOD, AcpGrant, AttentionLookup, SESSION_HOLD_METHOD};
 
 /// Lifecycle frames: prompt, permission requests, tool state transitions. Carries no AI body text;
 /// lets the observer and cross-window takeover rebuild the fact stream.
@@ -65,6 +73,19 @@ struct AgentTrack {
     working_directories: HashMap<String, String>,
     current_session_id: Option<String>,
     listening_ports: Vec<u16>,
+    /// Sessions held on their own, apart from the agent: the holder and the epoch of its hold. A session not listed
+    /// here is held by whoever holds the agent.
+    session_holds: HashMap<String, (String, u64)>,
+    /// Requests that open a session for a holder of its own, by the raw JSON form of their id.
+    opening_holders: HashMap<String, String>,
+}
+
+/// One session taken on its own: what its new holder needs to go on with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionHold {
+    pub agent_id: String,
+    /// This session's agent requests that are still unanswered, in arrival order.
+    pub pending_agent_requests: Vec<PendingAgentRequest>,
 }
 
 impl AgentTrack {
@@ -82,7 +103,14 @@ impl AgentTrack {
             working_directories: HashMap::new(),
             current_session_id: None,
             listening_ports: Vec::new(),
+            session_holds: HashMap::new(),
+            opening_holders: HashMap::new(),
         }
+    }
+
+    /// Who holds this session: its own holder, or whoever holds the agent.
+    fn holder(&self, session_id: &str) -> &str {
+        self.session_holds.get(session_id).map_or(self.owner_id.as_str(), |(holder, _)| holder.as_str())
     }
 
     /// Drops the pending request with this raw id, returning its session.
@@ -124,6 +152,8 @@ impl AgentTrack {
 
 #[derive(Debug, Default)]
 pub struct RuntimeRegistry {
+    /// The epoch the next session hold takes: a hold given back and taken again is a different hold.
+    next_hold_epoch: u64,
     tracks: HashMap<String, AgentTrack>,
     run_states: HashMap<String, SessionRunState>,
     /// sessionId -> known session title. Two sources: the "title currently shown" pushed by the
@@ -196,6 +226,7 @@ impl RuntimeRegistry {
                     track.reported_states.remove(&session_id);
                     track.pending_requests.retain(|(_, pending)| pending.session_id.as_ref() != Some(&session_id));
                     track.working_directories.remove(&session_id);
+                    track.session_holds.remove(&session_id);
                     if track.current_session_id.as_ref() == Some(&session_id) {
                         track.current_session_id = None;
                     }
@@ -216,8 +247,20 @@ impl RuntimeRegistry {
                 changed |= apply_title_frame(&mut self.run_states, &mut self.known_titles, &value);
                 continue;
             }
-            let session_id = self.tracks.get_mut(agent_id).and_then(|track| apply_inbound(track, &value));
-            if let Some(session_id) = session_id {
+            let epoch = self.next_hold_epoch;
+            let session_id = self.tracks.get_mut(agent_id).and_then(|track| {
+                // Whoever opened the session holds it from the frame that reports it.
+                let opening = value
+                    .get("method")
+                    .is_none()
+                    .then(|| value.get("id").and_then(|id| track.opening_holders.remove(&id.to_string())))
+                    .flatten();
+                let session_id = apply_inbound(track, &value)?;
+                let held = opening.map(|holder| track.session_holds.insert(session_id.clone(), (holder, epoch)));
+                Some((session_id, held.is_some()))
+            });
+            if let Some((session_id, held)) = session_id {
+                self.next_hold_epoch += u64::from(held);
                 changed |= self.refresh_session(agent_id, &session_id, now_ms);
             }
         }
@@ -290,15 +333,28 @@ impl RuntimeRegistry {
                 return None;
             }
             track.owner_id = owner_id.clone();
+            // The session asked for is taken whoever held it; the others stay with a holder of their own.
+            track.session_holds.remove(session_id);
             Some((
                 agent_id.clone(),
-                track.sessions.clone(),
-                track.pending_requests.iter().map(|(_, pending)| pending.request.clone()).collect::<Vec<_>>(),
+                track
+                    .sessions
+                    .iter()
+                    .map(|tracked| (tracked.clone(), track.holder(tracked).to_string()))
+                    .collect::<Vec<_>>(),
+                track
+                    .pending_requests
+                    .iter()
+                    .filter(|(_, pending)| {
+                        pending.session_id.as_ref().is_none_or(|pending| !track.session_holds.contains_key(pending))
+                    })
+                    .map(|(_, pending)| pending.request.clone())
+                    .collect::<Vec<_>>(),
             ))
         })?;
-        for tracked_session in sessions {
+        for (tracked_session, holder) in sessions {
             if let Some(state) = self.run_states.get_mut(&tracked_session) {
-                state.owner_id = owner_id.clone();
+                state.owner_id = holder;
             }
         }
         Some(AttachInfo {
@@ -310,6 +366,73 @@ impl RuntimeRegistry {
         })
     }
 
+    /// Take one session on its own. The agent and its other sessions stay with whoever holds them.
+    pub fn hold_session(&mut self, session_id: &str, holder: String) -> Option<SessionHold> {
+        let epoch = self.next_hold_epoch;
+        let (agent_id, track) =
+            self.tracks.iter_mut().find(|(_, track)| track.sessions.iter().any(|tracked| tracked == session_id))?;
+        track.session_holds.insert(session_id.to_string(), (holder.clone(), epoch));
+        self.next_hold_epoch += 1;
+        let hold = SessionHold {
+            agent_id: agent_id.clone(),
+            pending_agent_requests: track
+                .pending_requests
+                .iter()
+                .filter(|(_, pending)| pending.session_id.as_deref() == Some(session_id))
+                .map(|(_, pending)| pending.request.clone())
+                .collect(),
+        };
+        if let Some(state) = self.run_states.get_mut(session_id) {
+            state.owner_id = holder;
+        }
+        Some(hold)
+    }
+
+    /// This session's agent requests that are still unanswered, in arrival order.
+    pub fn pending_requests_for(&self, session_id: &str) -> Vec<PendingAgentRequest> {
+        self.tracks
+            .values()
+            .flat_map(|track| track.pending_requests.iter())
+            .filter(|(_, pending)| pending.session_id.as_deref() == Some(session_id))
+            .map(|(_, pending)| pending.request.clone())
+            .collect()
+    }
+
+    /// The agent and the epoch of the hold this holder has on the session, while it has one.
+    pub fn session_hold(&self, session_id: &str, holder: &str) -> Option<(String, u64)> {
+        self.tracks.iter().find_map(|(agent_id, track)| {
+            let (held_by, epoch) = track.session_holds.get(session_id)?;
+            (held_by == holder).then(|| (agent_id.clone(), *epoch))
+        })
+    }
+
+    /// Give one session back to whoever holds the agent.
+    pub fn release_hold(&mut self, session_id: &str, holder: &str) -> bool {
+        let Some(track) = self
+            .tracks
+            .values_mut()
+            .find(|track| track.session_holds.get(session_id).is_some_and(|(held_by, _)| held_by == holder))
+        else {
+            return false;
+        };
+        track.session_holds.remove(session_id);
+        if let Some(state) = self.run_states.get_mut(session_id) {
+            state.owner_id = track.owner_id.clone();
+        }
+        true
+    }
+
+    /// The session this request opens, once the agent reports it, is held by `holder` on its own.
+    pub(crate) fn expect_holder(&mut self, agent_id: &str, request_id: String, holder: String) {
+        self.tracks.get_mut(agent_id).expect("tracked agent").opening_holders.insert(request_id, holder);
+    }
+
+    /// The session of an agent request that is still unanswered (`None` inside: it names no session).
+    pub fn pending_request_session(&self, agent_id: &str, request_id: &str) -> Option<Option<String>> {
+        let track = self.tracks.get(agent_id)?;
+        track.pending_requests.iter().find(|(id, _)| id == request_id).map(|(_, pending)| pending.session_id.clone())
+    }
+
     pub fn release_session(&mut self, session_id: &str, owner_id: &str) -> bool {
         let Some(track) = self.tracks.values_mut().find(|track| track.sessions.iter().any(|id| id == session_id))
         else {
@@ -319,7 +442,12 @@ impl RuntimeRegistry {
             return false;
         }
         track.owner_id.clear();
-        let sessions = track.sessions.clone();
+        let sessions = track
+            .sessions
+            .iter()
+            .filter(|tracked| !track.session_holds.contains_key(tracked.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
         for tracked_session in sessions {
             if let Some(state) = self.run_states.get_mut(&tracked_session) {
                 state.owner_id.clear();
@@ -329,10 +457,23 @@ impl RuntimeRegistry {
     }
 
     pub fn detach_owner(&mut self, owner_id: &str) -> bool {
-        for track in self.tracks.values_mut().filter(|track| track.owner_id == owner_id) {
-            track.owner_id.clear();
-        }
         let mut changed = false;
+        for track in self.tracks.values_mut() {
+            if track.owner_id == owner_id {
+                track.owner_id.clear();
+            }
+            track.opening_holders.retain(|_, holder| holder != owner_id);
+            // A session let go of on its own goes back to whoever holds the agent.
+            track.session_holds.retain(|_, (holder, _)| holder != owner_id);
+            for session_id in &track.sessions {
+                if let Some(state) = self.run_states.get_mut(session_id)
+                    && state.owner_id != track.holder(session_id)
+                {
+                    state.owner_id = track.holder(session_id).to_string();
+                    changed = true;
+                }
+            }
+        }
         for state in self.run_states.values_mut().filter(|state| state.owner_id == owner_id) {
             state.owner_id.clear();
             changed = true;
@@ -473,7 +614,7 @@ impl RuntimeRegistry {
         let track = self.tracks.get(agent_id).expect("tracked agent");
         let state = track.state(session_id);
         let reusable_draft = !track.used_sessions.contains(session_id);
-        let owner_id = track.owner_id.clone();
+        let owner_id = track.holder(session_id).to_string();
         let cwd = track.working_directories.get(session_id).cloned().unwrap_or_default();
         let inactive_session_ids =
             track.sessions.iter().filter(|tracked| tracked.as_str() != session_id).cloned().collect::<Vec<_>>();

@@ -25,10 +25,14 @@
 //!   has write access to the agents of its sub-owners, and `detachOwner` reassigns a sub-owner's
 //!   agents to no owner.
 
+pub mod acp;
+
 use std::future::IntoFuture;
 use std::sync::{Arc, Mutex};
 
-use alwith_runtime_core::{AgentMetadata, ResponseError, Runtime, RuntimeEvent, RuntimeEventSink, SESSION_EVENTS_PAGE};
+use alwith_runtime_core::{
+    AgentMetadata, AgentStream, ResponseError, Runtime, RuntimeEvent, RuntimeEventSink, SESSION_EVENTS_PAGE,
+};
 use async_trait::async_trait;
 use axum::Router;
 use axum::extract::State;
@@ -61,6 +65,13 @@ pub const SHUTDOWN_FORCE_WINDOW: std::time::Duration = std::time::Duration::from
 pub trait AgentLauncher: Send + Sync {
     /// `params` is the raw `launch` field of the `start` request; the host defines its shape.
     async fn prepare(&self, agent_id: &str, owner_id: &str, params: Value) -> Result<(Command, AgentMetadata), String>;
+    /// An agent that is no process to start: one on another machine, or one linked into the host. Asked before
+    /// `prepare`; `None` means this `launch` names a process.
+    async fn connect(
+        &self, _agent_id: &str, _owner_id: &str, _params: &Value,
+    ) -> Result<Option<(AgentStream, AgentMetadata)>, String> {
+        Ok(None)
+    }
     /// The version reported as `version`.
     fn version(&self) -> String;
 }
@@ -606,6 +617,10 @@ pub async fn execute(
     match command {
         RuntimeCommand::Start { agent_id, launch, owner } => {
             let owner_id = owner_of(connection, owner);
+            if let Some((stream, metadata)) = server.launcher.connect(&agent_id, &owner_id, &launch).await? {
+                runtime.start_stream(agent_id, metadata, stream).await?;
+                return Ok(Value::Null);
+            }
             let (mut command, metadata) = server.launcher.prepare(&agent_id, &owner_id, launch).await?;
             runtime.start(agent_id, metadata, &mut command).await?;
             Ok(Value::Null)

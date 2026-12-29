@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{oneshot, watch};
 
 use crate::attention::{self, AttentionStore, ProcessLease};
+use crate::link::{AgentInput, AgentLink, AgentStream};
 use crate::process::AgentProcess;
-use crate::{AttachInfo, Journal, RuntimeRegistry, SessionEventFrame, SessionRunState, is_lifecycle_line};
+use crate::{AttachInfo, Journal, RuntimeRegistry, SessionEventFrame, SessionHold, SessionRunState, is_lifecycle_line};
 use crate::{MAX_MESSAGE_BYTES, OversizedEnvelope, ProtocolFrame, oversized_envelope, protocol_lines};
 
 /// Default journal directory: under the system cache directory, so "Settings → Cache → Clear" reclaims it in one go.
@@ -32,7 +33,6 @@ pub const SESSION_EVENTS_PAGE: usize = 2_000;
 
 const OUTPUT_BATCH_WINDOW: Duration = Duration::from_millis(16);
 const PORT_SCAN_INTERVAL: Duration = Duration::from_secs(2);
-
 
 // Credentials go to the engine, never to observers or replay diagnostics.
 fn public_request_line(value: &Value) -> String {
@@ -153,6 +153,28 @@ pub trait RuntimeEventSink: Send + Sync {
     fn publish(&self, event: RuntimeEvent);
 }
 
+/// What an ACP request comes to: the agent's result, or an error from the agent or from the Runtime.
+pub type AcpOutcome = Result<Value, ResponseError>;
+
+/// Where the answer to a request goes.
+enum Reply {
+    /// To a caller waiting for it, as soon as the answer is read.
+    Waiter(oneshot::Sender<AcpOutcome>),
+    /// Into the stream of the agent's frames, at the place the answer has among them: called after every frame
+    /// that came before it was published, and before any that came after.
+    InOrder(Box<dyn FnOnce(AcpOutcome) + Send>),
+}
+
+impl Reply {
+    /// For an answer that is not one of the agent's frames: the request was retracted, or the agent is gone.
+    fn resolve(self, outcome: AcpOutcome) {
+        match self {
+            Self::Waiter(sender) => drop(sender.send(outcome)),
+            Self::InOrder(reply) => reply(outcome),
+        }
+    }
+}
+
 struct ProviderUpdate {
     provider: String,
     revision: Option<u64>,
@@ -162,7 +184,7 @@ struct ProviderUpdate {
 /// when the Runtime itself asked, and for a prompt once its holder let go, because the turn belongs to the session.
 struct PendingAcp {
     identity: Arc<()>,
-    sender: oneshot::Sender<Result<Value, ResponseError>>,
+    reply: Reply,
     owner_id: String,
     method: String,
     id: Value,
@@ -171,8 +193,8 @@ struct PendingAcp {
 struct AgentHandle {
     ownership: Arc<()>,
     private_values: PrivateValues,
-    stdin: Arc<AsyncMutex<ChildStdin>>,
-    child: AgentProcess,
+    input: Arc<AsyncMutex<AgentInput>>,
+    link: AgentLink,
     metadata: AgentMetadata,
     failure: Option<String>,
     initialize_request_id: Option<Value>,
@@ -191,6 +213,17 @@ struct AgentHandle {
     next_acp_id: u64,
 }
 
+/// What must still hold when a queued message reaches the agent.
+#[derive(Clone)]
+enum Fence {
+    /// The agent has not changed hands since the message was accepted.
+    Agent(Arc<()>),
+    /// The session is still under the same hold.
+    Session { session_id: String, holder: String, epoch: u64 },
+    /// The message opens a session: `holder` holds what the agent reports back, on its own.
+    Opening { holder: String },
+}
+
 /// Prefix of ACP request ids the Runtime sends; apps use numeric ids, so the two never collide.
 const ACP_REQUEST_ID_PREFIX: &str = "rt-";
 /// Protocol version the Runtime reports when it handshakes on an app's behalf.
@@ -200,6 +233,13 @@ pub const ACP_PROTOCOL_VERSION: u64 = 2;
 struct AcceptedLine {
     line: String,
     stamp: Option<(String, u64)>,
+}
+
+/// What one agent frame leaves to publish, in the order the agent wrote it.
+enum Accepted {
+    Line(AcceptedLine),
+    /// The answer to a request whose reply goes out in order.
+    Reply(Box<dyn FnOnce(AcpOutcome) + Send>, AcpOutcome),
 }
 
 /// Where this frame landed in a batch of journal actions: a line is journaled at most once, so the first match suffices.
@@ -338,7 +378,7 @@ impl Runtime {
                 return;
             }
             handle.failure = Some(error.clone());
-            match handle.child.start_kill() {
+            match handle.link.start_stop() {
                 Ok(()) => error,
                 Err(kill_error) => format!("{error}; stop agent failed: {kill_error}"),
             }
@@ -378,24 +418,7 @@ impl Runtime {
     ) -> Result<(), String> {
         let lane = self.lane(&agent_id);
         let _operation = lane.lock().await;
-        // Refuse outright while a process with the same name is alive. Switching engines is "stop, wait until it has
-        // really exited, then start"; there is no implicit replacement, so "two processes for one agentId" cannot exist
-        // and late output has no ownership ambiguity. The handle stays in the table until teardown (pump reads EOF →
-        // reap → broadcast Exit), so this also covers the window where the process is dead but its last lines are
-        // still draining.
-        if self.agents.lock().map_err(|error| error.to_string())?.contains_key(&agent_id) {
-            return Err(format!(
-                "agent {agent_id} is still running; stop it and wait for its exit before starting again"
-            ));
-        }
-        let removed_sessions = self
-            .registry
-            .lock()
-            .map_err(|error| error.to_string())?
-            .begin_agent(agent_id.clone(), metadata.owner_id.clone());
-        if !removed_sessions.is_empty() {
-            self.publish_run_states();
-        }
+        self.begin_agent(&agent_id, &metadata)?;
 
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child = AgentProcess::spawn(command).map_err(|error| format!("spawn ACP agent: {error}"))?;
@@ -403,25 +426,14 @@ impl Runtime {
         let stdin = child.inner().stdin.take().ok_or("ACP agent has no stdin")?;
         let stdout = child.inner().stdout.take().ok_or("ACP agent has no stdout")?;
         let stderr = child.inner().stderr.take().ok_or("ACP agent has no stderr")?;
-        self.agents.lock().map_err(|error| error.to_string())?.insert(
-            agent_id.clone(),
-            AgentHandle {
-                ownership: Arc::new(()),
-                private_values: PrivateValues::command(command),
-                stdin: Arc::new(AsyncMutex::new(stdin)),
-                child,
-                metadata,
-                failure: None,
-                lease,
-                initialize_request_id: None,
-                initialize_response: None,
-                pending_acp: HashMap::new(),
-                retracted_acp: HashSet::new(),
-                pending_providers: HashMap::new(),
-                provider_changes: watch::channel(()).0,
-                next_acp_id: 1,
-            },
-        );
+        self.hold_agent(
+            &agent_id,
+            metadata,
+            PrivateValues::command(command),
+            Box::new(stdin),
+            AgentLink::Process(child),
+            lease,
+        )?;
 
         let runtime = Arc::clone(self);
         let stdout_agent_id = agent_id.clone();
@@ -447,6 +459,71 @@ impl Runtime {
         Ok(())
     }
 
+    /// Holds an agent that is no child process of this Runtime: one linked into this process, or one
+    /// reached over a connection. Everything after the start is the same as for a process.
+    pub async fn start_stream(
+        self: &Arc<Self>, agent_id: String, metadata: AgentMetadata, stream: AgentStream,
+    ) -> Result<(), String> {
+        let lane = self.lane(&agent_id);
+        let _operation = lane.lock().await;
+        self.begin_agent(&agent_id, &metadata)?;
+        let AgentStream { input, output, stop } = stream;
+        self.hold_agent(&agent_id, metadata, PrivateValues::default(), input, AgentLink::stream(stop), None)?;
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            runtime.pump_stdout(agent_id, output).await;
+        });
+        Ok(())
+    }
+
+    fn begin_agent(&self, agent_id: &str, metadata: &AgentMetadata) -> Result<(), String> {
+        // Refuse outright while a process with the same name is alive. Switching engines is "stop, wait until it has
+        // really exited, then start"; there is no implicit replacement, so "two processes for one agentId" cannot exist
+        // and late output has no ownership ambiguity. The handle stays in the table until teardown (pump reads EOF →
+        // reap → broadcast Exit), so this also covers the window where the process is dead but its last lines are
+        // still draining.
+        if self.agents.lock().map_err(|error| error.to_string())?.contains_key(agent_id) {
+            return Err(format!(
+                "agent {agent_id} is still running; stop it and wait for its exit before starting again"
+            ));
+        }
+        let removed_sessions = self
+            .registry
+            .lock()
+            .map_err(|error| error.to_string())?
+            .begin_agent(agent_id.to_string(), metadata.owner_id.clone());
+        if !removed_sessions.is_empty() {
+            self.publish_run_states();
+        }
+        Ok(())
+    }
+
+    fn hold_agent(
+        &self, agent_id: &str, metadata: AgentMetadata, private_values: PrivateValues, input: AgentInput,
+        link: AgentLink, lease: Option<ProcessLease>,
+    ) -> Result<(), String> {
+        self.agents.lock().map_err(|error| error.to_string())?.insert(
+            agent_id.to_string(),
+            AgentHandle {
+                ownership: Arc::new(()),
+                private_values,
+                input: Arc::new(AsyncMutex::new(input)),
+                link,
+                metadata,
+                failure: None,
+                lease,
+                initialize_request_id: None,
+                initialize_response: None,
+                pending_acp: HashMap::new(),
+                retracted_acp: HashSet::new(),
+                pending_providers: HashMap::new(),
+                provider_changes: watch::channel(()).0,
+                next_acp_id: 1,
+            },
+        );
+        Ok(())
+    }
+
     fn ownership_fence(&self, agent_id: &str, owner_id: &str) -> Result<Arc<()>, String> {
         let agents = self.agents.lock().map_err(|error| error.to_string())?;
         let handle = agents.get(agent_id).ok_or_else(|| format!("no agent process {agent_id}"))?;
@@ -459,14 +536,14 @@ impl Runtime {
     /// Revalidate the captured ownership epoch inside the dispatch lane, after every queue wait.
     pub async fn send_owned(self: &Arc<Self>, agent_id: &str, line: String, owner_id: &str) -> Result<(), String> {
         let fence = self.ownership_fence(agent_id, owner_id)?;
-        self.send_fenced(agent_id, line, Some(fence)).await
+        self.send_fenced(agent_id, line, Some(Fence::Agent(fence))).await
     }
 
     pub async fn send(self: &Arc<Self>, agent_id: &str, line: String) -> Result<(), String> {
         self.send_fenced(agent_id, line, None).await
     }
 
-    async fn send_fenced(self: &Arc<Self>, agent_id: &str, line: String, fence: Option<Arc<()>>) -> Result<(), String> {
+    async fn send_fenced(self: &Arc<Self>, agent_id: &str, line: String, fence: Option<Fence>) -> Result<(), String> {
         if line.len() > MAX_MESSAGE_BYTES {
             return Err(format!("ACP message exceeds {MAX_MESSAGE_BYTES} bytes"));
         }
@@ -492,7 +569,7 @@ impl Runtime {
                 // Both raw send and ACP requests reserve before their first await.
                 handle.pending_providers.insert(id.clone(), None);
             }
-            Arc::clone(&handle.stdin)
+            Arc::clone(&handle.input)
         };
         let runtime = Arc::clone(self);
         let agent_id = agent_id.to_string();
@@ -503,7 +580,7 @@ impl Runtime {
                 && let Some(id) = provider_request
             {
                 let mut agents = runtime.agents.lock().map_err(|error| error.to_string())?;
-                if let Some(handle) = agents.get_mut(&agent_id).filter(|handle| Arc::ptr_eq(&handle.stdin, &process)) {
+                if let Some(handle) = agents.get_mut(&agent_id).filter(|handle| Arc::ptr_eq(&handle.input, &process)) {
                     handle.pending_providers.remove(&id);
                     handle.provider_changes.send_replace(());
                 }
@@ -514,20 +591,28 @@ impl Runtime {
         .map_err(|error| format!("Runtime send task failed: {error}"))?
     }
 
-    async fn send_inner(&self, agent_id: &str, value: Value, fence: Option<&Arc<()>>) -> Result<(), String> {
+    async fn send_inner(&self, agent_id: &str, value: Value, fence: Option<&Fence>) -> Result<(), String> {
         self.slow_mode_wait().await;
         let lane = self.lane(agent_id);
         let _operation = lane.lock().await;
-        let stdin = {
+        if let Some(Fence::Session { session_id, holder, epoch }) = fence
+            && self.registry.lock().map_err(|error| error.to_string())?.session_hold(session_id, holder)
+                != Some((agent_id.to_string(), *epoch))
+        {
+            return Err(format!("session changed hands before dispatch: {session_id}"));
+        }
+        let input = {
             let agents = self.agents.lock().map_err(|error| error.to_string())?;
             let handle = agents.get(agent_id).ok_or_else(|| format!("no agent process {agent_id}"))?;
-            if fence.is_some_and(|fence| !Arc::ptr_eq(fence, &handle.ownership)) {
+            if let Some(Fence::Agent(fence)) = fence
+                && !Arc::ptr_eq(fence, &handle.ownership)
+            {
                 return Err(format!("agent ownership changed before dispatch: {agent_id}"));
             }
             if let Some(error) = &handle.failure {
                 return Err(error.clone());
             }
-            Arc::clone(&handle.stdin)
+            Arc::clone(&handle.input)
         };
         // ACP v2 handshakes once per connection; when a new owner (reload, attach) sends `initialize` again the Runtime
         // replays the original response from cache instead of bothering the engine.
@@ -607,9 +692,13 @@ impl Runtime {
         } else {
             None
         };
+        if let Some(Fence::Opening { holder }) = fence {
+            let id = value.get("id").ok_or("opening a session requires a request id")?.to_string();
+            self.registry.lock().map_err(|error| error.to_string())?.expect_holder(agent_id, id, holder.clone());
+        }
         let wire_line = value.to_string();
         let write_result = async {
-            let mut writer = stdin.lock().await;
+            let mut writer = input.lock().await;
             writer.write_all(wire_line.as_bytes()).await?;
             writer.write_all(b"\n").await?;
             writer.flush().await
@@ -663,7 +752,7 @@ impl Runtime {
             if !actual.is_empty() && actual != owner_id && !actual.starts_with(&format!("{owner_id}:")) {
                 return Err(format!("agent is not owned by this connection: {agent_id}"));
             }
-            handle.child.start_kill().map_err(|error| format!("stop agent {agent_id}: {error}"))?;
+            handle.link.start_stop().map_err(|error| format!("stop agent {agent_id}: {error}"))?;
         }
         Ok(())
     }
@@ -677,7 +766,7 @@ impl Runtime {
 
     pub fn stop(&self, agent_id: &str) -> Result<(), String> {
         if let Some(handle) = self.agents.lock().map_err(|error| error.to_string())?.get_mut(agent_id) {
-            handle.child.start_kill().map_err(|error| format!("stop agent {agent_id}: {error}"))?;
+            handle.link.start_stop().map_err(|error| format!("stop agent {agent_id}: {error}"))?;
         }
         Ok(())
     }
@@ -700,7 +789,7 @@ impl Runtime {
             .iter()
             .map(|(agent_id, handle)| AgentSnapshot {
                 agent_id: agent_id.clone(),
-                pid: handle.child.id(),
+                pid: handle.link.process_id(),
                 owner_id: handle.metadata.owner_id.clone(),
                 provider: handle.metadata.provider.clone(),
                 model: handle.metadata.model.clone(),
@@ -829,6 +918,7 @@ impl Runtime {
     /// session's turn, not the holder's request: it goes on for the next holder and is only ever ended by
     /// `session/cancel`.
     pub async fn detach_owner(self: &Arc<Self>, owner_id: &str) -> bool {
+        let mut replies = Vec::new();
         let retracted = {
             let mut agents = self.agents.lock().expect("runtime agents lock poisoned");
             let mut retracted = Vec::new();
@@ -845,10 +935,10 @@ impl Runtime {
                     .collect();
                 for id in abandoned {
                     let pending = handle.pending_acp.remove(&id).expect("abandoned request was just listed");
-                    let _ = pending.sender.send(Err(ResponseError::runtime(format!(
-                        "{} retracted: its holder {owner_id} let go",
-                        pending.method
-                    ))));
+                    replies.push((
+                        pending.reply,
+                        ResponseError::runtime(format!("{} retracted: its holder {owner_id} let go", pending.method)),
+                    ));
                     handle.retracted_acp.insert(id);
                     retracted.push((agent_id.clone(), pending.id));
                 }
@@ -858,6 +948,9 @@ impl Runtime {
             }
             retracted
         };
+        for (reply, error) in replies {
+            reply.resolve(Err(error));
+        }
         for (agent_id, id) in retracted {
             let frame =
                 serde_json::json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": id } });
@@ -926,6 +1019,12 @@ impl Runtime {
     pub fn release_session(&self, session_id: &str, owner_id: &str) -> bool {
         let mut registry = self.registry.lock().expect("runtime registry lock poisoned");
         let Some(agent_id) = registry.agent_id_for_session(session_id) else { return false };
+        // A session held on its own goes back to whoever holds the agent; the agent does not change hands.
+        if registry.release_hold(session_id, owner_id) {
+            drop(registry);
+            self.publish_run_states();
+            return true;
+        }
         if !registry.release_session(session_id, owner_id) {
             return false;
         }
@@ -950,9 +1049,10 @@ impl Runtime {
             .map_or_else(|| line.to_string(), |handle| handle.private_values.line(line))
     }
 
-    fn accept_line(&self, agent_id: &str, line: String) -> Result<Option<AcceptedLine>, String> {
+    fn accept_line(&self, agent_id: &str, line: String) -> Result<Option<Accepted>, String> {
         let value = serde_json::from_str::<Value>(&line).ok();
         let mut answered_runtime_request = false;
+        let mut reply_in_order = None;
         {
             let mut agents = self.agents.lock().map_err(|error| error.to_string())?;
             let handle = agents.get_mut(agent_id).ok_or("agent stopped while receiving")?;
@@ -978,7 +1078,10 @@ impl Runtime {
                         Some(error) if !error.is_null() => Err(ResponseError::parse(error)),
                         _ => Ok(response.get("result").cloned().unwrap_or(Value::Null)),
                     };
-                    let _ = pending.sender.send(outcome);
+                    match pending.reply {
+                        Reply::Waiter(sender) => drop(sender.send(outcome)),
+                        Reply::InOrder(reply) => reply_in_order = Some((reply, outcome)),
+                    }
                     answered_runtime_request = true;
                 } else if handle.retracted_acp.remove(&id) {
                     // The answer the protocol owes a retracted request: nobody is waiting for it.
@@ -1004,7 +1107,11 @@ impl Runtime {
             now_ms(),
         );
         let stamp = journal_stamp(self.commit_journal());
-        Ok(if answered_runtime_request { None } else { Some(AcceptedLine { line, stamp }) })
+        Ok(match reply_in_order {
+            Some((reply, outcome)) => Some(Accepted::Reply(reply, outcome)),
+            None if answered_runtime_request => None,
+            None => Some(Accepted::Line(AcceptedLine { line, stamp })),
+        })
     }
 
     /// The line an agent frame contributes. A message over the limit is not delivered, and it ends
@@ -1024,16 +1131,16 @@ impl Runtime {
             }
             OversizedEnvelope { id: Some(id), method: true } => {
                 log::warn!("Runtime: {agent_id}: request {id}: {message}");
-                let stdin = self
+                let input = self
                     .agents
                     .lock()
                     .expect("runtime agents lock poisoned")
                     .get(agent_id)
-                    .map(|handle| Arc::clone(&handle.stdin));
-                if let Some(stdin) = stdin {
+                    .map(|handle| Arc::clone(&handle.input));
+                if let Some(input) = input {
                     let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error });
                     tokio::spawn(async move {
-                        let mut input = stdin.lock().await;
+                        let mut input = input.lock().await;
                         let _ = input.write_all(format!("{answer}\n").as_bytes()).await.and(input.flush().await);
                     });
                 }
@@ -1046,7 +1153,7 @@ impl Runtime {
         }
     }
 
-    async fn pump_stdout(self: Arc<Self>, agent_id: String, stdout: tokio::process::ChildStdout) {
+    async fn pump_stdout(self: Arc<Self>, agent_id: String, stdout: impl AsyncRead + Unpin) {
         let mut reader = protocol_lines(stdout);
         let lane = self.lane(&agent_id);
         loop {
@@ -1119,7 +1226,7 @@ impl Runtime {
                     }
                 }
                 if !accepted.is_empty() {
-                    self.publish_agent_lines(&agent_id, accepted);
+                    self.publish_accepted(&agent_id, accepted);
                 }
                 self.publish_run_states();
             }
@@ -1134,10 +1241,10 @@ impl Runtime {
         self.persist_leases();
         if let Some(handle) = &mut handle {
             for (_, pending) in handle.pending_acp.drain() {
-                let _ = pending.sender.send(Err(ResponseError::runtime(format!("agent {agent_id} exited"))));
+                pending.reply.resolve(Err(ResponseError::runtime(format!("agent {agent_id} exited"))));
             }
             // A closed stdout ends the ACP channel; a still-running process must not hold the agent lane forever.
-            if let Err(error) = handle.child.stop_and_wait().await {
+            if let Err(error) = handle.link.stop_and_wait().await {
                 self.publish(RuntimeEvent::Stderr {
                     agent_id: agent_id.clone(),
                     line: format!("stop and wait agent exit: {error}"),
@@ -1151,7 +1258,22 @@ impl Runtime {
     }
 
     fn publish_agent_lines(&self, agent_id: &str, accepted: Vec<AcceptedLine>) {
-        for AcceptedLine { line, stamp } in &accepted {
+        self.publish_accepted(agent_id, accepted.into_iter().map(Accepted::Line).collect());
+    }
+
+    /// The agent lane must be held, and no lock of the Runtime: a reply that goes out in order may ask the Runtime.
+    fn publish_accepted(&self, agent_id: &str, accepted: Vec<Accepted>) {
+        let mut lines = Vec::new();
+        for accepted in accepted {
+            let AcceptedLine { line, stamp } = match accepted {
+                Accepted::Line(line) => line,
+                Accepted::Reply(reply, outcome) => {
+                    reply(outcome);
+                    continue;
+                }
+            };
+            lines.push(line);
+            let line = lines.last().expect("line was just pushed");
             let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
             let Some(method) = value.get("method").and_then(Value::as_str) else { continue };
             let params = value.get("params").cloned().unwrap_or(Value::Null);
@@ -1175,8 +1297,9 @@ impl Runtime {
                 }),
             }
         }
-        let lines = accepted.into_iter().map(|accepted| accepted.line).collect();
-        self.publish(RuntimeEvent::Inbound { agent_id: agent_id.to_string(), lines });
+        if !lines.is_empty() {
+            self.publish(RuntimeEvent::Inbound { agent_id: agent_id.to_string(), lines });
+        }
     }
 
     /// Send an ACP request to the agent on the app's behalf and wait for the response. It takes the same path as
@@ -1196,24 +1319,47 @@ impl Runtime {
         self: &Arc<Self>, agent_id: &str, method: &str, params: Value, request_id: Option<Value>, owner_id: &str,
     ) -> Result<Value, ResponseError> {
         let fence = self.ownership_fence(agent_id, owner_id)?;
-        self.acp_request_fenced(agent_id, method, params, request_id, owner_id, Some(fence)).await
+        self.acp_request_fenced(agent_id, method, params, request_id, owner_id, Some(Fence::Agent(fence))).await
     }
 
     async fn acp_request_fenced(
         self: &Arc<Self>, agent_id: &str, method: &str, params: Value, request_id: Option<Value>, owner_id: &str,
-        fence: Option<Arc<()>>,
+        fence: Option<Fence>,
     ) -> Result<Value, ResponseError> {
-        let identity = Arc::new(());
-        let (id, id_value, receiver) = {
-            let mut agents = self.agents.lock().map_err(|error| error.to_string())?;
-            let handle = agents.get_mut(agent_id).ok_or_else(|| format!("no agent process {agent_id}"))?;
-            if fence.as_ref().is_some_and(|fence| !Arc::ptr_eq(fence, &handle.ownership)) {
+        if method == "initialize" {
+            let agents = self.agents.lock().map_err(|error| error.to_string())?;
+            let handle = agents.get(agent_id).ok_or_else(|| format!("no agent process {agent_id}"))?;
+            if let Some(Fence::Agent(fence)) = &fence
+                && !Arc::ptr_eq(fence, &handle.ownership)
+            {
                 return Err(format!("agent ownership changed before request: {agent_id}").into());
             }
-            if method == "initialize"
-                && let Some(cached) = &handle.initialize_response
-            {
+            if let Some(cached) = &handle.initialize_response {
                 return Ok(cached.clone());
+            }
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.acp_dispatch(agent_id, method, params, request_id, owner_id, fence, Reply::Waiter(sender)).await?;
+        receiver.await.unwrap_or_else(|_| {
+            Err(ResponseError::runtime(format!("agent {agent_id} exited before answering {method}")))
+        })
+    }
+
+    /// Send the request and leave its answer to `reply`. An error here means the request never reached the agent,
+    /// and `reply` is dropped unused.
+    #[expect(clippy::too_many_arguments)]
+    async fn acp_dispatch(
+        self: &Arc<Self>, agent_id: &str, method: &str, params: Value, request_id: Option<Value>, owner_id: &str,
+        fence: Option<Fence>, reply: Reply,
+    ) -> Result<(), ResponseError> {
+        let identity = Arc::new(());
+        let (id, id_value) = {
+            let mut agents = self.agents.lock().map_err(|error| error.to_string())?;
+            let handle = agents.get_mut(agent_id).ok_or_else(|| format!("no agent process {agent_id}"))?;
+            if let Some(Fence::Agent(fence)) = &fence
+                && !Arc::ptr_eq(fence, &handle.ownership)
+            {
+                return Err(format!("agent ownership changed before request: {agent_id}").into());
             }
             let id_value = match request_id {
                 Some(id @ (Value::String(_) | Value::Number(_))) => id,
@@ -1234,18 +1380,17 @@ impl Runtime {
                     "request id {id} is still pending on agent {agent_id}"
                 )));
             }
-            let (sender, receiver) = oneshot::channel();
             handle.pending_acp.insert(
                 id.clone(),
                 PendingAcp {
                     identity: Arc::clone(&identity),
-                    sender,
+                    reply,
                     owner_id: owner_id.to_string(),
                     method: method.to_string(),
                     id: id_value.clone(),
                 },
             );
-            (id, id_value, receiver)
+            (id, id_value)
         };
         // The agent sees the id exactly as the client chose it, so a later `$/cancel_request` names the same request.
         let frame = serde_json::json!({ "jsonrpc": "2.0", "id": id_value, "method": method, "params": params });
@@ -1257,9 +1402,7 @@ impl Runtime {
             }
             return Err(error.into());
         }
-        receiver.await.unwrap_or_else(|_| {
-            Err(ResponseError::runtime(format!("agent {agent_id} exited before answering {method}")))
-        })
+        Ok(())
     }
 
     /// Send an ACP notification to the agent (`session/cancel` and the like).
@@ -1296,6 +1439,149 @@ impl Runtime {
             None => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result.unwrap_or(Value::Null) }),
         };
         self.send_owned(agent_id, frame.to_string(), owner_id).await.map_err(ResponseError::runtime)
+    }
+
+    /// `acp_request_held`, with the answer going out among the agent's frames at its own place (see `Reply`), under
+    /// the request id the caller chose. The id is the caller's to keep apart from every other holder's.
+    pub async fn acp_call_held(
+        self: &Arc<Self>, session_id: &str, method: &str, params: Value, request_id: Value, holder: &str,
+        reply: impl FnOnce(AcpOutcome) + Send + 'static,
+    ) -> Result<(), ResponseError> {
+        if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+            return Err(ResponseError::invalid_params(format!("{method} does not name session {session_id}")));
+        }
+        let (agent_id, fence) = self.session_fence(session_id, holder)?;
+        let reply = Reply::InOrder(Box::new(reply));
+        self.acp_dispatch(&agent_id, method, params, Some(request_id), holder, Some(fence), reply).await
+    }
+
+    /// `acp_open_session`, with the answer going out in order like `acp_call_held`.
+    pub async fn acp_call_opening(
+        self: &Arc<Self>, agent_id: &str, method: &str, params: Value, request_id: Value, holder: &str,
+        reply: impl FnOnce(AcpOutcome) + Send + 'static,
+    ) -> Result<(), ResponseError> {
+        if !matches!(method, "session/new" | "session/resume" | "session/fork") {
+            return Err(ResponseError::invalid_params(format!("{method} does not open a session")));
+        }
+        let fence = Fence::Opening { holder: holder.to_string() };
+        let reply = Reply::InOrder(Box::new(reply));
+        self.acp_dispatch(agent_id, method, params, Some(request_id), holder, Some(fence), reply).await
+    }
+
+    /// Withdraw a request this holder sent and still waits on: the agent is told with `$/cancel_request`, and still
+    /// owes its answer.
+    pub async fn acp_withdraw(
+        self: &Arc<Self>, agent_id: &str, request_id: &Value, holder: &str,
+    ) -> Result<(), ResponseError> {
+        let waiting = self.agents.lock().map_err(|error| error.to_string())?.get(agent_id).is_some_and(|handle| {
+            handle.pending_acp.get(&request_id.to_string()).is_some_and(|pending| pending.owner_id == holder)
+        });
+        if !waiting {
+            return Err(format!("no request {request_id} of this connection is waiting").into());
+        }
+        let frame = serde_json::json!({ "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": request_id } });
+        self.send(agent_id, frame.to_string()).await.map_err(ResponseError::runtime)
+    }
+
+    /// This session's agent requests that are still unanswered, in arrival order.
+    pub fn pending_agent_requests(&self, session_id: &str) -> Vec<alwith_runtime_protocol::PendingAgentRequest> {
+        self.registry.lock().expect("runtime registry lock poisoned").pending_requests_for(session_id)
+    }
+
+    /// Whether this holder holds the session on its own.
+    pub fn holds_session(&self, session_id: &str, holder: &str) -> bool {
+        self.registry.lock().expect("runtime registry lock poisoned").session_hold(session_id, holder).is_some()
+    }
+
+    /// Take one session on its own: the agent and its other sessions stay with whoever holds them, and only this
+    /// session's unanswered requests come back. Taking it again is a new hold, so what was queued under the old one
+    /// is refused.
+    pub async fn hold_session(&self, session_id: &str, holder: String) -> Option<SessionHold> {
+        loop {
+            let agent_id =
+                self.registry.lock().expect("runtime registry lock poisoned").agent_id_for_session(session_id)?;
+            let lane = self.lane(&agent_id);
+            let _operation = lane.lock().await;
+            let hold = {
+                let mut registry = self.registry.lock().expect("runtime registry lock poisoned");
+                // The session may have moved while waiting for the lane.
+                if registry.agent_id_for_session(session_id).as_deref() != Some(agent_id.as_str()) {
+                    continue;
+                }
+                registry.hold_session(session_id, holder.clone())?
+            };
+            self.publish_run_states();
+            return Some(hold);
+        }
+    }
+
+    fn session_fence(&self, session_id: &str, holder: &str) -> Result<(String, Fence), String> {
+        let (agent_id, epoch) = self
+            .registry
+            .lock()
+            .map_err(|error| error.to_string())?
+            .session_hold(session_id, holder)
+            .ok_or_else(|| format!("session is not held by this connection: {session_id}"))?;
+        Ok((agent_id, Fence::Session { session_id: session_id.to_string(), holder: holder.to_string(), epoch }))
+    }
+
+    /// An ACP request about one session, from the holder of that session. The Runtime assigns the request id: two
+    /// holders on one agent choose their ids apart from each other.
+    pub async fn acp_request_held(
+        self: &Arc<Self>, session_id: &str, method: &str, params: Value, holder: &str,
+    ) -> Result<Value, ResponseError> {
+        if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+            return Err(ResponseError::invalid_params(format!("{method} does not name session {session_id}")));
+        }
+        let (agent_id, fence) = self.session_fence(session_id, holder)?;
+        self.acp_request_fenced(&agent_id, method, params, None, holder, Some(fence)).await
+    }
+
+    /// An ACP notification about one session (`session/cancel` and the like), from the holder of that session.
+    pub async fn acp_notify_held(
+        self: &Arc<Self>, session_id: &str, method: &str, params: Value, holder: &str,
+    ) -> Result<(), ResponseError> {
+        if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+            return Err(ResponseError::invalid_params(format!("{method} does not name session {session_id}")));
+        }
+        let (agent_id, fence) = self.session_fence(session_id, holder)?;
+        let frame = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        self.send_fenced(&agent_id, frame.to_string(), Some(fence)).await.map_err(ResponseError::runtime)
+    }
+
+    /// Answer an agent request that belongs to a session this holder holds. A request that names no session is the
+    /// agent holder's to answer.
+    pub async fn acp_respond_held(
+        self: &Arc<Self>, agent_id: &str, id: Value, result: Option<Value>, error: Option<Value>, holder: &str,
+    ) -> Result<(), ResponseError> {
+        let session_id = self
+            .registry
+            .lock()
+            .map_err(|error| error.to_string())?
+            .pending_request_session(agent_id, &id.to_string())
+            .ok_or_else(|| format!("no unanswered agent request {id}"))?
+            .ok_or_else(|| format!("agent request {id} belongs to no session"))?;
+        let (held_agent_id, fence) = self.session_fence(&session_id, holder)?;
+        if held_agent_id != agent_id {
+            return Err(format!("agent request {id} is not from agent {agent_id}").into());
+        }
+        let frame = match error {
+            Some(error) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+            None => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result.unwrap_or(Value::Null) }),
+        };
+        self.send_fenced(agent_id, frame.to_string(), Some(fence)).await.map_err(ResponseError::runtime)
+    }
+
+    /// Open a session (`session/new`, `session/resume`, `session/fork`) that `holder` holds on its own from the
+    /// frame that reports it. Who may open one on this agent is the caller's decision.
+    pub async fn acp_open_session(
+        self: &Arc<Self>, agent_id: &str, method: &str, params: Value, holder: &str,
+    ) -> Result<Value, ResponseError> {
+        if !matches!(method, "session/new" | "session/resume" | "session/fork") {
+            return Err(ResponseError::invalid_params(format!("{method} does not open a session")));
+        }
+        let fence = Fence::Opening { holder: holder.to_string() };
+        self.acp_request_fenced(agent_id, method, params, None, holder, Some(fence)).await
     }
 
     /// Handshake once; if it already happened (the app sent `initialize` itself, or the Runtime did on its behalf)
@@ -1364,7 +1650,7 @@ impl Runtime {
             .lock()
             .expect("runtime agents lock poisoned")
             .iter()
-            .map(|(agent_id, handle)| (agent_id.clone(), handle.child.id().expect("running ACP agent has process id")))
+            .filter_map(|(agent_id, handle)| Some((agent_id.clone(), handle.link.port_scan_root()?)))
             .collect::<Vec<_>>();
         if agents.is_empty() {
             return;
@@ -1389,7 +1675,7 @@ impl Runtime {
             .lock()
             .expect("runtime agents lock poisoned")
             .iter()
-            .map(|(agent_id, handle)| (agent_id.clone(), handle.child.id()))
+            .map(|(agent_id, handle)| (agent_id.clone(), handle.link.process_id()))
             .collect::<HashMap<_, _>>();
         let mut changed = false;
         let mut registry = self.registry.lock().expect("runtime registry lock poisoned");
@@ -2075,6 +2361,68 @@ for line in sys.stdin:
         runtime.stop("agent").unwrap();
     }
 
+    // An agent that is no child process: its lines go both ways, it has no process id, and stopping it
+    // is what the caller said stops it.
+    #[tokio::test]
+    async fn an_agent_held_as_a_stream_is_driven_and_stopped_like_a_process() {
+        use tokio::io::AsyncReadExt;
+
+        let runtime = Arc::new(test_runtime());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
+        runtime.add_sink(&sink);
+        let (to_agent, mut agent_reads) = tokio::io::duplex(1024);
+        let (agent_writes, from_agent) = tokio::io::duplex(1024);
+        let agent_writes = Arc::new(Mutex::new(Some(agent_writes)));
+        let stopped = Arc::clone(&agent_writes);
+        let stream = AgentStream {
+            input: Box::new(to_agent),
+            output: Box::new(from_agent),
+            // The agent ends by closing what it writes.
+            stop: Box::new(move || {
+                stopped.lock().expect("agent output").take();
+                Ok(())
+            }),
+        };
+
+        runtime.start_stream("agent-1".to_string(), metadata("embedded"), stream).await.expect("hold the agent");
+        assert_eq!(runtime.agent_snapshots().iter().map(|agent| agent.pid).collect::<Vec<_>>(), vec![None]);
+
+        runtime.send("agent-1", r#"{"jsonrpc":"2.0","method":"test/ping"}"#.to_string()).await.expect("send");
+        let mut received = vec![0; 64];
+        let read = agent_reads.read(&mut received).await.expect("the agent reads");
+        assert_eq!(&received[..read], b"{\"jsonrpc\":\"2.0\",\"method\":\"test/ping\"}\n");
+
+        let mut writer = agent_writes.lock().expect("agent output").take().expect("the agent still runs");
+        writer.write_all(b"first\nsecond\n").await.expect("the agent writes");
+        *agent_writes.lock().expect("agent output") = Some(writer);
+
+        let mut lines = Vec::new();
+        while lines.len() < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("runtime event timeout")
+                .expect("runtime event channel");
+            if let RuntimeEvent::Inbound { lines: batch, .. } = event {
+                lines.extend(batch);
+            }
+        }
+        assert_eq!(lines, vec!["first".to_string(), "second".to_string()]);
+
+        runtime.stop("agent-1").expect("stop");
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("runtime event timeout")
+                .expect("runtime event channel");
+            if let RuntimeEvent::Exit { agent_id } = event {
+                assert_eq!(agent_id, "agent-1");
+                break;
+            }
+        }
+        assert!(runtime.agent_snapshots().is_empty());
+    }
+
     #[tokio::test]
     async fn batches_stdout_and_removes_exited_process() {
         let runtime = Arc::new(test_runtime());
@@ -2255,6 +2603,109 @@ for line in sys.stdin:
         assert!(runtime.agents.lock().unwrap().get("agent").unwrap().pending_acp.is_empty());
     }
 
+    // Two holders on one agent: each opens, drives and answers its own session, neither reaches the other's, and
+    // only the agent's holder may stop the agent.
+    #[tokio::test]
+    async fn a_session_held_on_its_own_leaves_the_agent_and_its_other_sessions_alone() {
+        let runtime = Arc::new(test_runtime());
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
+        runtime.add_sink(&sink);
+        let mut command = Command::new("python3");
+        command.args([
+            "-c",
+            r#"
+import json,sys
+def out(frame): print(json.dumps(frame),flush=True)
+opened=0
+turns={}
+for line in sys.stdin:
+    frame=json.loads(line)
+    method=frame.get('method')
+    if method=='session/new':
+        opened+=1
+        out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}})
+    elif method=='session/prompt':
+        session=frame['params']['sessionId']
+        turns['ask-'+session]=frame['id']
+        out({'jsonrpc':'2.0','id':'ask-'+session,'method':'session/request_permission','params':{'sessionId':session}})
+    elif method is None and frame.get('id') in turns:
+        out({'jsonrpc':'2.0','id':turns.pop(frame['id']),'result':{'answer':frame.get('result')}})
+"#,
+        ]);
+        runtime.start("agent".into(), metadata("codex"), &mut command).await.unwrap();
+        let owner_of = |runtime: &Runtime, session_id: &str| {
+            runtime.run_states().into_iter().find(|state| state.session_id == session_id).expect("session").owner_id
+        };
+
+        let first = runtime.acp_request("agent", "session/new", serde_json::json!({"cwd":"/a"}), None, "main").await;
+        assert_eq!(first.unwrap(), serde_json::json!({"sessionId":"s1"}));
+        let second = runtime.acp_open_session("agent", "session/new", serde_json::json!({"cwd":"/b"}), "remote").await;
+        assert_eq!(second.unwrap(), serde_json::json!({"sessionId":"s2"}));
+        assert_eq!(owner_of(&runtime, "s1"), "main");
+        assert_eq!(owner_of(&runtime, "s2"), "remote");
+        assert!(runtime.owns_agent("agent", "main"));
+        assert!(runtime.stop_owned("agent", "remote").is_err());
+
+        let prompt = |session_id: &'static str, holder: Option<&'static str>| {
+            let runtime = Arc::clone(&runtime);
+            let params = serde_json::json!({"sessionId": session_id});
+            tokio::spawn(async move {
+                match holder {
+                    Some(holder) => runtime.acp_request_held(session_id, "session/prompt", params, holder).await,
+                    None => runtime.acp_request_owned("agent", "session/prompt", params, None, "main").await,
+                }
+            })
+        };
+        let first_turn = prompt("s1", None);
+        let second_turn = prompt("s2", Some("remote"));
+        let mut asked = 0;
+        while asked < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .expect("runtime event timeout")
+                .expect("runtime event channel");
+            asked += usize::from(matches!(event, RuntimeEvent::AcpAgentRequest { .. }));
+        }
+
+        // What the other session asks is not the holder's to see or to answer.
+        let allow = || Some(serde_json::json!({"outcome":"allow"}));
+        let refused = runtime.acp_respond_held("agent", serde_json::json!("ask-s1"), allow(), None, "remote").await;
+        assert!(refused.unwrap_err().message.contains("not held"));
+        let wrong = serde_json::json!({"sessionId":"s1"});
+        assert!(runtime.acp_request_held("s1", "session/prompt", wrong, "remote").await.is_err());
+        let taken_over = runtime.attach("s1", "main".into()).await.unwrap();
+        let ids = |requests: &[alwith_runtime_protocol::PendingAgentRequest]| {
+            requests.iter().map(|request| request.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&taken_over.pending_agent_requests), vec![serde_json::json!("ask-s1")]);
+        assert_eq!(owner_of(&runtime, "s2"), "remote");
+
+        runtime.acp_respond_held("agent", serde_json::json!("ask-s2"), allow(), None, "remote").await.unwrap();
+        assert_eq!(second_turn.await.unwrap().unwrap(), serde_json::json!({"answer":{"outcome":"allow"}}));
+        runtime.acp_respond_owned("agent", serde_json::json!("ask-s1"), allow(), None, "main").await.unwrap();
+        assert_eq!(first_turn.await.unwrap().unwrap(), serde_json::json!({"answer":{"outcome":"allow"}}));
+
+        // Another holder takes the session: the first one's hold is over, and taking it back is a new hold.
+        let (_, stale) = runtime.session_fence("s2", "remote").unwrap();
+        let taken = runtime.hold_session("s2", "phone".into()).await.unwrap();
+        assert_eq!((taken.agent_id.as_str(), taken.pending_agent_requests.len()), ("agent", 0));
+        assert_eq!(owner_of(&runtime, "s2"), "phone");
+        let ping = serde_json::json!({"sessionId":"s2"});
+        let lost = runtime.acp_notify_held("s2", "_test/ping", ping.clone(), "remote").await;
+        assert!(lost.unwrap_err().message.contains("not held"));
+        runtime.hold_session("s2", "remote".into()).await.unwrap();
+        let frame = serde_json::json!({"jsonrpc":"2.0", "method":"_test/ping", "params": ping}).to_string();
+        let queued = runtime.send_fenced("agent", frame, Some(stale)).await;
+        assert!(queued.unwrap_err().contains("changed hands"));
+        runtime.acp_notify_held("s2", "_test/ping", ping, "remote").await.unwrap();
+
+        // Letting go gives the session back to whoever holds the agent.
+        runtime.detach_owner("remote").await;
+        assert_eq!(owner_of(&runtime, "s2"), "main");
+        assert!(runtime.owns_agent("agent", "main"));
+    }
+
     #[tokio::test]
     async fn takeover_and_return_do_not_revive_an_old_dispatch_fence() {
         let runtime = dsh_runtime().await;
@@ -2265,7 +2716,11 @@ for line in sys.stdin:
         runtime.attach("session", "main".into()).await.unwrap();
         let frame = serde_json::json!({"jsonrpc":"2.0", "method":"_test/ping", "params":{}}).to_string();
         assert!(
-            runtime.send_fenced("agent", frame.clone(), Some(fence)).await.unwrap_err().contains("ownership changed")
+            runtime
+                .send_fenced("agent", frame.clone(), Some(Fence::Agent(fence)))
+                .await
+                .unwrap_err()
+                .contains("ownership changed")
         );
         runtime.send_owned("agent", frame, "main").await.unwrap();
     }

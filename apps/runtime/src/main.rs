@@ -12,6 +12,12 @@
 //! `alwith-module.json` is spawned as a child process. The app calls it through
 //! `modules/<name>/<method>`, and its events are broadcast as `{"type":"module"}`.
 //!
+//! Other machines: `--acp IP:PORT` also serves ACP there (`ws://IP:PORT/acp`), next to whichever `--listen` is
+//! in use. It requires `ALWITH_RUNTIME_ACP_TOKEN` and `ALWITH_RUNTIME_ACP_LAUNCH` (the `launch` of the one agent
+//! every link speaks to, started when the first link opens); `ALWITH_RUNTIME_ACP_ROOTS` (a JSON array of
+//! directories) limits where sessions may be opened. A `launch` with `remote` holds such an agent from this side:
+//! `{ "remote": { "url": "wss://host/acp", "token": "..." }, "engine": "codex", "provider": "...", "model": "..." }`.
+//!
 //! Engine table `ALWITH_RUNTIME_ENGINES` (JSON):
 //! ```json
 //! { "codex": { "command": "/path/codex-acp-v2", "args": [], "env": { "CODEX_PATH": "/path/codex" } } }
@@ -26,8 +32,12 @@ use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use alwith_runtime_core::{AgentMetadata, AttentionStore, Journal, ResponseError, Runtime};
+use alwith_runtime_core::{
+    AcpGrant, AgentMetadata, AgentStream, AttentionStore, Journal, LINK_ABANDONED_AFTER, LINK_OUTBOX_BYTES, LINK_RETRY,
+    ResponseError, Runtime, dial_link,
+};
 use alwith_runtime_modules::{ModuleExtension, ModuleHost};
+use alwith_runtime_ws::acp::{ACP_KEEPALIVE, AcpAccess, AcpEntry, dial_ws};
 use alwith_runtime_ws::{AgentLauncher, RuntimeCommand, RuntimeServer, execute};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -65,6 +75,57 @@ struct StartParams {
     /// by Runtime.
     #[serde(default)]
     connection: String,
+}
+
+/// The `launch` of an agent on another machine. The labels are for the run state, as they are for a process.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteParams {
+    remote: RemoteAddress,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    provider: String,
+    provider_revision: Option<u64>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    connection: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteAddress {
+    url: String,
+    token: String,
+}
+
+/// `--acp`: one agent for every link, started with `launch` when the first link opens and again if it has exited.
+struct SharedAgent {
+    runtime: Arc<Runtime>,
+    launcher: Arc<TableLauncher>,
+    token: String,
+    launch: Value,
+    roots: Vec<std::path::PathBuf>,
+    starting: tokio::sync::Mutex<()>,
+}
+
+const SHARED_AGENT: &str = "acp";
+
+#[async_trait]
+impl AcpAccess for SharedAgent {
+    fn peer(&self, token: &str) -> Option<String> {
+        (token == self.token).then(|| "remote".to_string())
+    }
+
+    async fn grant(&self, peer: &str, link: u64, _request: &str) -> Result<AcpGrant, String> {
+        let _starting = self.starting.lock().await;
+        if self.runtime.agent_owner(SHARED_AGENT).is_none() {
+            // Nobody on this machine holds it: the sessions belong to the links.
+            let (mut command, metadata) = self.launcher.prepare(SHARED_AGENT, "", self.launch.clone()).await?;
+            self.runtime.start(SHARED_AGENT.to_string(), metadata, &mut command).await?;
+        }
+        Ok(AcpGrant { roots: self.roots.clone(), ..AcpGrant::new(SHARED_AGENT, format!("{peer}:{link}")) })
+    }
 }
 
 struct TableLauncher {
@@ -126,6 +187,29 @@ impl AgentLauncher for TableLauncher {
                 connection: params.connection,
             },
         ))
+    }
+
+    async fn connect(
+        &self, _agent_id: &str, owner_id: &str, params: &Value,
+    ) -> Result<Option<(AgentStream, AgentMetadata)>, String> {
+        if params.get("remote").is_none() {
+            return Ok(None);
+        }
+        let params: RemoteParams =
+            serde_json::from_value(params.clone()).map_err(|error| format!("start params: {error}"))?;
+        let dial = dial_ws(params.remote.url, params.remote.token, None, ACP_KEEPALIVE);
+        let (stream, _) = dial_link(dial, LINK_RETRY, LINK_OUTBOX_BYTES);
+        Ok(Some((
+            stream,
+            AgentMetadata {
+                owner_id: owner_id.to_string(),
+                engine: params.engine,
+                provider: params.provider,
+                provider_revision: params.provider_revision,
+                model: params.model,
+                connection: params.connection,
+            },
+        )))
     }
 
     fn version(&self) -> String {
@@ -195,7 +279,25 @@ enum Listen {
     Ws(SocketAddr),
 }
 
-const USAGE: &str = "usage: alwith-runtime [--listen stdio://|ws://IP:PORT] [--version] [--export-protocol rust]";
+const USAGE: &str =
+    "usage: alwith-runtime [--listen stdio://|ws://IP:PORT] [--acp IP:PORT] [--version] [--export-protocol rust]";
+
+/// Takes `--acp` out of the arguments: where to serve ACP to other machines, if anywhere.
+fn parse_acp(args: &[String]) -> Result<(Option<SocketAddr>, Vec<String>), String> {
+    let mut address = None;
+    let mut rest = Vec::new();
+    let mut iterator = args.iter();
+    while let Some(argument) = iterator.next() {
+        match argument.as_str() {
+            "--acp" => address = Some(iterator.next().ok_or("--acp needs a value")?.clone()),
+            other if other.starts_with("--acp=") => address = Some(other["--acp=".len()..].to_string()),
+            _ => rest.push(argument.clone()),
+        }
+    }
+    let address =
+        address.map(|address| address.parse().map_err(|error| format!("--acp {address}: {error}"))).transpose()?;
+    Ok((address, rest))
+}
 
 fn parse_listen(args: &[String]) -> Result<Listen, String> {
     let mut listen = None;
@@ -232,6 +334,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("alwith-runtime {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let (acp, args) = parse_acp(&args)?;
     let listen = parse_listen(&args)?;
     raise_file_descriptor_limit();
     let engines: HashMap<String, EngineSpec> = serde_json::from_str(&required("ALWITH_RUNTIME_ENGINES"))?;
@@ -263,6 +366,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         modules: Arc::clone(&module_host),
         launch_resolver: launch_resolver.clone(),
     });
+    if let Some(address) = acp {
+        let access = Arc::new(SharedAgent {
+            runtime: Arc::clone(&runtime),
+            launcher: Arc::clone(&launcher),
+            token: required("ALWITH_RUNTIME_ACP_TOKEN"),
+            launch: serde_json::from_str(&required("ALWITH_RUNTIME_ACP_LAUNCH"))?,
+            roots: match env::var("ALWITH_RUNTIME_ACP_ROOTS") {
+                Ok(roots) => serde_json::from_str(&roots)?,
+                Err(_) => Vec::new(),
+            },
+            starting: tokio::sync::Mutex::new(()),
+        });
+        let entry = AcpEntry::new(Arc::clone(&runtime), access, LINK_OUTBOX_BYTES, LINK_ABANDONED_AFTER, ACP_KEEPALIVE);
+        let listener = TcpListener::bind(address).await?;
+        // Not on stdout: there it would be a frame of the stdio protocol.
+        log::info!("serving ACP to other machines at ws://{}/acp", listener.local_addr()?);
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, entry.router()).await {
+                log::error!("ACP listener: {error}");
+            }
+        });
+    }
     let server = RuntimeServer::new(runtime, launcher, extension, token);
     if let Some(dir) = &modules_dir {
         let host = &module_host;
@@ -325,6 +450,19 @@ mod tests {
     fn stdio_is_the_default() {
         assert!(matches!(parse_listen(&[]).unwrap(), Listen::Stdio));
         assert!(matches!(parse_listen(&args(&["--listen", "stdio://"])).unwrap(), Listen::Stdio));
+    }
+
+    #[test]
+    fn acp_is_taken_out_of_the_arguments_and_leaves_listen_alone() {
+        let (acp, rest) = parse_acp(&args(&["--acp", "127.0.0.1:7000", "--listen", "ws://127.0.0.1:4321"])).unwrap();
+        assert_eq!(acp.unwrap().port(), 7000);
+        assert!(matches!(parse_listen(&rest).unwrap(), Listen::Ws(_)));
+        let (acp, rest) = parse_acp(&args(&["--acp=127.0.0.1:7001"])).unwrap();
+        assert_eq!(acp.unwrap().port(), 7001);
+        assert!(matches!(parse_listen(&rest).unwrap(), Listen::Stdio));
+        assert_eq!(parse_acp(&args(&[])).unwrap(), (None, Vec::new()));
+        assert!(parse_acp(&args(&["--acp"])).is_err());
+        assert!(parse_acp(&args(&["--acp", "nowhere"])).is_err());
     }
 
     #[test]

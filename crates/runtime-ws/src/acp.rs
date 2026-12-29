@@ -1,0 +1,551 @@
+//! ACP for other machines, over WebSocket: the accepting side mounted at `/acp`, and the dialing
+//! side as something the Runtime can hold like an agent of its own.
+//!
+//! A connection carries one link line a text message (`alwith_runtime_core::LinkHost`), so a link
+//! outlives the connections it runs over. The handshake names the protocol and the token the same
+//! way the Runtime's own protocol does: `Sec-WebSocket-Protocol: alwith-acp-link-v1,
+//! alwith-auth.<token>`. Whatever follows `?` in the URL goes to [`AcpAccess::grant`] as it is.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use alwith_runtime_core::{
+    AcpGrant, LinkDial, LinkHost, LinkReader, LinkWriter, MAX_MESSAGE_BYTES, RunState, Runtime, RuntimeEvent,
+    RuntimeEventSink,
+};
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::ws::{Message, WebSocketUpgrade};
+use axum::extract::{RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::get;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_util::codec::{FramedRead, LinesCodec};
+
+use crate::AUTH_PREFIX;
+
+pub const ACP_PROTOCOL: &str = "alwith-acp-link-v1";
+/// How often each side of a connection says it is still there. A side that hears nothing for three
+/// of these gives the connection up; the link goes on over the next one.
+pub const ACP_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// A link line plus what WebSocket puts around it.
+const MAX_FRAME_BYTES: usize = MAX_MESSAGE_BYTES + 64;
+
+/// Who may reach what from another machine. The host decides; the protocol layer only asks.
+#[async_trait]
+pub trait AcpAccess: Send + Sync {
+    /// The peer this token stands for, if it stands for one. Links belong to the peer.
+    fn peer(&self, token: &str) -> Option<String>;
+    /// What a new link of this peer reaches, asked once a link. `request` is what followed `?` in
+    /// the URL the peer dialed. The agent named in the grant must be running when this returns.
+    async fn grant(&self, peer: &str, link: u64, request: &str) -> Result<AcpGrant, String>;
+    /// A session of this peer needs it, or finished, while its link had no connection. The notice is for the
+    /// peer's own devices and says nothing of the session: it is safe to hand to a push service. Called from
+    /// where the Runtime publishes; it must not wait.
+    fn unattended(&self, _peer: &str, _notice: AcpNotice) {}
+}
+
+/// What can be said outside a connection about a session that wants its holder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcpNotice {
+    /// Trades for the session inside the connection (`ATTENTION_SESSION_METHOD`), once. Random; names nothing.
+    pub token: String,
+    /// `requires_action` or `done`.
+    pub state: RunState,
+}
+
+/// Watches one link's sessions for the moments they want a holder who is not connected.
+struct Unattended {
+    peer: String,
+    holder: String,
+    connected: tokio::sync::watch::Receiver<bool>,
+    access: Arc<dyn AcpAccess>,
+    tokens: Arc<Mutex<HashMap<String, String>>>,
+    /// The version of each session's state a notice already went out for.
+    noticed: Mutex<HashMap<String, u64>>,
+}
+
+impl RuntimeEventSink for Unattended {
+    fn publish(&self, event: RuntimeEvent) {
+        let RuntimeEvent::RunStates { sessions } = event else { return };
+        if *self.connected.borrow() {
+            return;
+        }
+        for state in sessions {
+            if state.owner_id != self.holder || !matches!(state.state, RunState::RequiresAction | RunState::Done) {
+                continue;
+            }
+            let mut noticed = self.noticed.lock().expect("noticed lock poisoned");
+            if noticed.insert(state.session_id.clone(), state.version) == Some(state.version) {
+                continue;
+            }
+            let token = uuid::Uuid::new_v4().to_string();
+            self.tokens.lock().expect("tokens lock poisoned").insert(token.clone(), state.session_id);
+            self.access.unattended(&self.peer, AcpNotice { token, state: state.state });
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AcpEntry {
+    runtime: Arc<Runtime>,
+    access: Arc<dyn AcpAccess>,
+    links: Arc<LinkHost>,
+    keepalive: Duration,
+}
+
+impl AcpEntry {
+    pub fn new(
+        runtime: Arc<Runtime>, access: Arc<dyn AcpAccess>, outbox_limit: usize, abandon_after: Duration,
+        keepalive: Duration,
+    ) -> Self {
+        Self { runtime, access, links: LinkHost::new(outbox_limit, abandon_after), keepalive }
+    }
+
+    /// The links other machines have here: which there are, and whether each is connected.
+    pub fn links(&self) -> &Arc<LinkHost> {
+        &self.links
+    }
+
+    /// The route to merge into the host's router.
+    pub fn router(self) -> Router {
+        Router::new().route("/acp", get(upgrade)).with_state(self)
+    }
+}
+
+async fn upgrade(
+    websocket: WebSocketUpgrade, headers: HeaderMap, RawQuery(request): RawQuery, State(entry): State<AcpEntry>,
+) -> Result<Response, StatusCode> {
+    let protocols = headers
+        .get("sec-websocket-protocol")
+        .and_then(|header| header.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut protocols = protocols.split(',').map(str::trim);
+    if !protocols.clone().any(|protocol| protocol == ACP_PROTOCOL) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let peer = protocols
+        .find_map(|protocol| protocol.strip_prefix(AUTH_PREFIX))
+        .and_then(|token| entry.access.peer(token))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(websocket
+        .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .protocols([ACP_PROTOCOL])
+        .on_upgrade(move |socket| async move {
+            let (reader, writer) = carry(
+                socket,
+                entry.keepalive,
+                Message::from,
+                || Message::Ping(Vec::new().into()),
+                |message| match message {
+                    Message::Text(text) => Heard::Line(text.to_string()),
+                    Message::Close(_) => Heard::Close,
+                    _ => Heard::Alive,
+                },
+            );
+            let opening = entry.clone();
+            let owner = peer.clone();
+            let accepted = entry
+                .links
+                .accept(&peer, reader, writer, move |link, stream, connected| {
+                    tokio::spawn(async move {
+                        let mut grant = match opening.access.grant(&owner, link, &request.unwrap_or_default()).await {
+                            Ok(grant) => grant,
+                            // Dropping the stream ends the link, which is how the other side hears of it.
+                            Err(error) => return log::error!("Runtime ACP: link {link} of {owner} refused: {error}"),
+                        };
+                        let tokens = Arc::new(Mutex::new(HashMap::new()));
+                        let traded = Arc::clone(&tokens);
+                        grant.attention =
+                            Some(Arc::new(move |token| traded.lock().expect("tokens lock poisoned").remove(token)));
+                        let unattended: Arc<dyn RuntimeEventSink> = Arc::new(Unattended {
+                            peer: owner.clone(),
+                            holder: grant.holder.clone(),
+                            connected,
+                            access: Arc::clone(&opening.access),
+                            tokens,
+                            noticed: Mutex::new(HashMap::new()),
+                        });
+                        let sink_id = opening.runtime.add_sink(&unattended);
+                        let (input, output) = tokio::io::split(stream);
+                        let served = opening.runtime.serve_acp(grant, input, output).await;
+                        opening.runtime.remove_sink(sink_id);
+                        if let Err(error) = served {
+                            log::warn!("Runtime ACP: link {link} of {owner}: {error}");
+                        }
+                    });
+                })
+                .await;
+            if let Err(error) = accepted {
+                log::warn!("Runtime ACP: connection of {peer}: {error}");
+            }
+        }))
+}
+
+enum Heard {
+    Line(String),
+    Close,
+    /// Anything else the other side sent: it is there.
+    Alive,
+}
+
+/// A WebSocket as the two byte streams a link runs over, one text message a line. The socket is
+/// given up when either stream is dropped, when the other side closes it, or when it stays silent.
+fn carry<S, M, E>(
+    socket: S, keepalive: Duration, line: fn(String) -> M, ping: fn() -> M, heard: fn(M) -> Heard,
+) -> (LinkReader, LinkWriter)
+where
+    S: Stream<Item = Result<M, E>> + Sink<M> + Send + 'static,
+    M: Send + 'static,
+    E: Send + 'static,
+{
+    let (near, far): (DuplexStream, DuplexStream) = tokio::io::duplex(256 * 1024);
+    tokio::spawn(async move {
+        let (mut sink, mut stream) = socket.split();
+        let (far_read, mut far_write) = tokio::io::split(far);
+        let mut lines = FramedRead::new(far_read, LinesCodec::new_with_max_length(MAX_FRAME_BYTES));
+        let silence = keepalive * 3;
+        let mut tick = tokio::time::interval(keepalive);
+        let mut last_heard = tokio::time::Instant::now();
+        loop {
+            // A send the other side never takes must not keep this side from noticing the silence.
+            let outgoing = tokio::select! {
+                next = lines.next() => match next {
+                    Some(Ok(next)) => line(next),
+                    _ => break,
+                },
+                message = stream.next() => {
+                    let Some(Ok(message)) = message else { break };
+                    last_heard = tokio::time::Instant::now();
+                    match heard(message) {
+                        Heard::Line(text) => {
+                            if far_write.write_all(text.as_bytes()).await.is_err() || far_write.write_all(b"\n").await.is_err() {
+                                break;
+                            }
+                        }
+                        Heard::Close => break,
+                        Heard::Alive => {}
+                    }
+                    continue;
+                }
+                _ = tick.tick() => {
+                    if last_heard.elapsed() > silence {
+                        break;
+                    }
+                    ping()
+                }
+            };
+            if !matches!(tokio::time::timeout(silence, sink.send(outgoing)).await, Ok(Ok(()))) {
+                break;
+            }
+        }
+        let _ = tokio::time::timeout(keepalive, sink.close()).await;
+    });
+    let (reader, writer) = tokio::io::split(near);
+    (Box::new(reader), Box::new(writer))
+}
+
+/// How to reach a Runtime that serves ACP at `url` (`ws://` or `wss://`, with `/acp` and whatever
+/// the other side's grant reads after `?`). `tls` replaces the public certificate roots, for an
+/// address that presents a certificate of its own.
+pub fn dial_ws(url: String, token: String, tls: Option<Arc<rustls::ClientConfig>>, keepalive: Duration) -> LinkDial {
+    Arc::new(move || {
+        let (url, token, tls) = (url.clone(), token.clone(), tls.clone());
+        Box::pin(async move {
+            let mut request = url.into_client_request().map_err(std::io::Error::other)?;
+            let protocols = format!("{ACP_PROTOCOL}, {AUTH_PREFIX}{token}").parse().map_err(std::io::Error::other)?;
+            request.headers_mut().insert("sec-websocket-protocol", protocols);
+            let limits = tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(MAX_FRAME_BYTES))
+                .max_frame_size(Some(MAX_FRAME_BYTES));
+            let connector = tls.map(tokio_tungstenite::Connector::Rustls);
+            let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(request, Some(limits), false, connector)
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(carry(
+                socket,
+                keepalive,
+                |line| tungstenite::Message::Text(line.into()),
+                || tungstenite::Message::Ping(Vec::new().into()),
+                |message| match message {
+                    tungstenite::Message::Text(text) => Heard::Line(text.to_string()),
+                    tungstenite::Message::Close(_) => Heard::Close,
+                    _ => Heard::Alive,
+                },
+            ))
+        })
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use alwith_runtime_core::{
+        ATTENTION_SESSION_METHOD, AgentMetadata, AttentionStore, Journal, LINK_ABANDONED_AFTER, LINK_OUTBOX_BYTES,
+        dial_link,
+    };
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio::process::Command;
+
+    use super::*;
+
+    fn runtime() -> Arc<Runtime> {
+        let root = tempfile::tempdir().unwrap().keep();
+        Arc::new(Runtime::with_storage(
+            Journal::open(root.join("sessions")).unwrap(),
+            AttentionStore::open(root).unwrap(),
+        ))
+    }
+
+    fn metadata(owner_id: &str) -> AgentMetadata {
+        AgentMetadata {
+            owner_id: owner_id.into(),
+            engine: "codex".into(),
+            provider: "test".into(),
+            provider_revision: None,
+            model: "test".into(),
+            connection: "test".into(),
+        }
+    }
+
+    /// Lets in whoever knows the word, and writes down what each new link asked for.
+    struct OneWord {
+        asked: Mutex<Vec<(String, u64, String)>>,
+        notices: tokio::sync::mpsc::UnboundedSender<(String, AcpNotice)>,
+    }
+
+    #[async_trait]
+    impl AcpAccess for OneWord {
+        fn peer(&self, token: &str) -> Option<String> {
+            (token == "word").then(|| "friend".to_string())
+        }
+
+        async fn grant(&self, peer: &str, link: u64, request: &str) -> Result<AcpGrant, String> {
+            self.asked.lock().unwrap().push((peer.into(), link, request.into()));
+            Ok(AcpGrant::new("agent", format!("{peer}:{link}")))
+        }
+
+        fn unattended(&self, peer: &str, notice: AcpNotice) {
+            self.notices.send((peer.into(), notice)).unwrap();
+        }
+    }
+
+    /// A Runtime with one agent, serving ACP on a port of this machine. Returns the port.
+    async fn serving(keepalive: Duration) -> (Arc<Runtime>, Arc<OneWord>, u16) {
+        let (host, access, port, _, _) = serving_with_notices(keepalive).await;
+        (host, access, port)
+    }
+
+    type Notices = tokio::sync::mpsc::UnboundedReceiver<(String, AcpNotice)>;
+
+    async fn serving_with_notices(keepalive: Duration) -> (Arc<Runtime>, Arc<OneWord>, u16, AcpEntry, Notices) {
+        let host = runtime();
+        let mut command = Command::new("python3");
+        command.args([
+            "-c",
+            r#"
+import json,sys
+opened=0
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get('method')=='session/new':
+        opened+=1
+        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}}),flush=True)
+    elif frame.get('method')=='_test/ask':
+        session=frame['params']['sessionId']
+        print(json.dumps({'jsonrpc':'2.0','id':'ask-'+session,'method':'session/request_permission','params':{'sessionId':session}}),flush=True)
+    elif 'id' in frame and 'method' in frame:
+        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'heard':frame['params']}}),flush=True)
+"#,
+        ]);
+        host.start("agent".into(), metadata("window"), &mut command).await.unwrap();
+        let (notices, noticed) = tokio::sync::mpsc::unbounded_channel();
+        let access = Arc::new(OneWord { asked: Mutex::new(Vec::new()), notices });
+        let entry =
+            AcpEntry::new(Arc::clone(&host), access.clone(), LINK_OUTBOX_BYTES, LINK_ABANDONED_AFTER, keepalive);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = entry.clone().router();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (host, access, port, entry, noticed)
+    }
+
+    async fn drive(client: &Arc<Runtime>, dial: LinkDial) -> serde_json::Value {
+        let (stream, _) = dial_link(dial, Duration::from_millis(20), LINK_OUTBOX_BYTES);
+        client.start_stream("far".into(), metadata("app"), stream).await.unwrap();
+        let opened = client.acp_request("far", "session/new", json!({"cwd":"/"}), None, "app").await.unwrap();
+        let session_id = opened["sessionId"].as_str().unwrap().to_string();
+        client
+            .acp_request("far", "session/prompt", json!({"sessionId": session_id, "text": "hello"}), None, "app")
+            .await
+            .unwrap()
+    }
+
+    // A Runtime on one machine holds an agent of a Runtime on another, over a real socket.
+    #[tokio::test]
+    async fn a_runtime_reaches_another_over_websocket() {
+        let (host, access, port) = serving(ACP_KEEPALIVE).await;
+        let url = format!("ws://127.0.0.1:{port}/acp?project=demo");
+        let answer = drive(&runtime(), dial_ws(url.clone(), "word".into(), None, ACP_KEEPALIVE)).await;
+        assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
+        assert_eq!(*access.asked.lock().unwrap(), vec![("friend".to_string(), 1, "project=demo".to_string())]);
+        let holder = host.run_states().into_iter().find(|state| state.session_id == "s1").unwrap().owner_id;
+        assert_eq!(holder, "friend:1");
+
+        // Without the word there is no connection at all.
+        assert!(dial_ws(url, "guess".into(), None, ACP_KEEPALIVE)().await.is_err());
+    }
+
+    // A session asks for its holder while the holder has no connection: a notice goes out that names nothing. Back
+    // on the connection the request is there, and the notice's token says which session it was, once.
+    #[tokio::test]
+    async fn a_session_that_wants_an_absent_holder_sends_a_notice_that_names_nothing() {
+        let (host, _access, port, entry, mut notices) = serving_with_notices(ACP_KEEPALIVE).await;
+        // A network the test can take away: every connection goes through a relay that can be stopped.
+        let through = dial_ws(format!("ws://127.0.0.1:{port}/acp"), "word".into(), None, ACP_KEEPALIVE);
+        let down = Arc::new(tokio::sync::watch::channel(false).0);
+        let relays = Arc::new(Mutex::new(Vec::new()));
+        let dial: LinkDial = {
+            let (down, relays) = (Arc::clone(&down), Arc::clone(&relays));
+            Arc::new(move || {
+                let (through, down, relays) = (Arc::clone(&through), Arc::clone(&down), Arc::clone(&relays));
+                Box::pin(async move {
+                    if *down.borrow() {
+                        return Err(std::io::ErrorKind::ConnectionRefused.into());
+                    }
+                    let (reader, writer) = through().await?;
+                    let (near, relay) = tokio::io::duplex(64 * 1024);
+                    relays.lock().unwrap().push(tokio::spawn(async move {
+                        let mut far = tokio::io::join(reader, writer);
+                        let mut relay = relay;
+                        let _ = tokio::io::copy_bidirectional(&mut relay, &mut far).await;
+                    }));
+                    let (reader, writer) = tokio::io::split(near);
+                    Ok((Box::new(reader) as LinkReader, Box::new(writer) as LinkWriter))
+                })
+            })
+        };
+        let client = runtime();
+        let (stream, mut connected) = dial_link(dial, Duration::from_millis(20), LINK_OUTBOX_BYTES);
+        client.start_stream("far".into(), metadata("app"), stream).await.unwrap();
+        client.acp_request("far", "session/new", json!({"cwd":"/"}), None, "app").await.unwrap();
+        // Asked while connected, the holder hears it on the connection and no notice is due.
+        host.acp_notify("agent", "_test/ask", json!({"sessionId":"s1"})).await.unwrap();
+        while client.pending_agent_requests("s1").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        client.acp_respond("far", json!("ask-s1"), Some(json!({})), None).await.unwrap();
+        while !host.pending_agent_requests("s1").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(notices.try_recv().is_err());
+
+        down.send_replace(true);
+        for relay in relays.lock().unwrap().drain(..) {
+            relay.abort();
+        }
+        connected.wait_for(|connected| !connected).await.unwrap();
+        while entry.links().is_connected("friend", 1) != Some(false) {
+            tokio::task::yield_now().await;
+        }
+        host.acp_notify("agent", "_test/ask", json!({"sessionId":"s1"})).await.unwrap();
+        let (peer, notice) = tokio::time::timeout(Duration::from_secs(10), notices.recv()).await.unwrap().unwrap();
+        assert_eq!((peer.as_str(), notice.state), ("friend", RunState::RequiresAction));
+        assert!(!notice.token.contains("s1"));
+
+        down.send_replace(false);
+        while client.pending_agent_requests("s1").is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let about =
+            client.acp_request("far", ATTENTION_SESSION_METHOD, json!({"token": notice.token}), None, "app").await;
+        assert_eq!(about.unwrap(), json!({"sessionId":"s1"}));
+        let again =
+            client.acp_request("far", ATTENTION_SESSION_METHOD, json!({"token": notice.token}), None, "app").await;
+        assert!(again.is_err());
+        assert!(notices.try_recv().is_err());
+    }
+
+    // The same over TLS, to an address that presents a certificate the dialing side was told to trust.
+    #[tokio::test]
+    async fn a_runtime_reaches_another_over_tls() {
+        let (_host, _access, port) = serving(ACP_KEEPALIVE).await;
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_port = listener.local_addr().unwrap().port();
+        // TLS ends in front of the Runtime, as it does behind any gateway.
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut secured) = acceptor.accept(socket).await else { return };
+                    let mut plain = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut secured, &mut plain).await;
+                });
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let trusting = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let trusting = Arc::new(trusting);
+        let url = format!("wss://localhost:{tls_port}/acp");
+        let answer = drive(&runtime(), dial_ws(url.clone(), "word".into(), Some(trusting), ACP_KEEPALIVE)).await;
+        assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
+
+        // A certificate nobody vouched for is refused.
+        assert!(dial_ws(url, "word".into(), None, ACP_KEEPALIVE)().await.is_err());
+    }
+
+    // A connection whose other side has gone silent is given up; one that answers is kept.
+    #[tokio::test]
+    async fn a_silent_connection_is_given_up_and_a_live_one_kept() {
+        let keepalive = Duration::from_millis(40);
+        let (_host, _access, port) = serving(keepalive).await;
+        let connect = || async {
+            let mut request = format!("ws://127.0.0.1:{port}/acp").into_client_request().unwrap();
+            let protocols = format!("{ACP_PROTOCOL}, {AUTH_PREFIX}word").parse().unwrap();
+            request.headers_mut().insert("sec-websocket-protocol", protocols);
+            tokio_tungstenite::connect_async(request).await.unwrap().0
+        };
+        // Answering pings is something a client does while it reads; this one does not read for a while.
+        let mut silent = connect().await;
+        let mut live = connect().await;
+        let kept = tokio::time::timeout(keepalive * 12, async {
+            loop {
+                match live.next().await {
+                    Some(Ok(tungstenite::Message::Ping(_))) => {}
+                    other => break other.map(|message| message.map(|_| ())),
+                }
+            }
+        })
+        .await;
+        assert!(kept.is_err(), "the live connection was closed: {kept:?}");
+        let given_up = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(tungstenite::Message::Ping(_))) = silent.next().await {}
+        })
+        .await;
+        assert!(given_up.is_ok(), "the silent connection is still open");
+    }
+}
