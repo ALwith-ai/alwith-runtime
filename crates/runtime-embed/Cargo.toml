@@ -18,6 +18,10 @@ async-trait = "0.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["io-util", "rt", "sync"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+libc = "0.2"
+
 [dev-dependencies]
 alwith-runtime-fixture = { path = "../runtime-fixture" }
 tempfile = "3"

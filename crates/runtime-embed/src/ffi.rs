@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::{Embedded, Lines};
 
 type Receive = extern "C" fn(context: *mut c_void, line: *const c_char);
-type EngineStart = extern "C" fn(receive: Receive, context: *mut c_void) -> *mut c_void;
-type EngineSend = unsafe extern "C" fn(engine: *const c_void, line: *const c_char);
+pub(crate) type EngineStart = extern "C" fn(receive: Receive, context: *mut c_void) -> *mut c_void;
+pub(crate) type EngineSend = unsafe extern "C" fn(engine: *const c_void, line: *const c_char);
 
 /// What the app or an engine passed for its own use; it answers for using it from another thread.
 struct Context(*mut c_void);

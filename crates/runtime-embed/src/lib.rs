@@ -5,6 +5,8 @@
 //! An engine is two functions, one that starts it and one that gives it a line, so the engine and this crate
 //! know nothing of each other: the app that links both names the one to the other.
 
+#[cfg(target_os = "android")]
+mod android;
 mod ffi;
 
 use std::collections::HashMap;

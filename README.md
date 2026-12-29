@@ -99,6 +99,8 @@ A phone starts no processes, so there the Runtime is a library the app links: `c
 - `alwith_runtime_send(runtime, line)` gives it a line.
 - `alwith_runtime_engine(runtime, name, start, send)` names an engine linked into the app: a function that starts it and one that gives it a line. The Runtime and the engine know nothing of each other; the app that links both names the one to the other.
 
+On Android the same three are the functions of `ai.alwith.runtime.Runtime`: `start(storage, receiver)`, `send(runtime, line)` and `engine(runtime, name, library, start, send)`, where an engine is named by the library the app loaded it from and the names of its two functions there.
+
 `start` with `"launch": {"engine": "<name>"}` holds that engine, and with `"launch": {"remote": {"url", "token", "fingerprint"}}` an agent on another machine. After that the two are asked, recorded and listed alike.
 
 ```sh
