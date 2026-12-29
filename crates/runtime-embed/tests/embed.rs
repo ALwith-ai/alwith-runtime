@@ -39,6 +39,8 @@ impl App {
         loop {
             let line = tokio::time::timeout(Duration::from_secs(10), self.heard.recv()).await.expect("an answer");
             let frame: Value = serde_json::from_str(&line.expect("the Runtime is running")).unwrap();
+            // What an agent wrote is not repeated to the app beside what the Runtime made of it.
+            assert!(!matches!(frame["type"].as_str(), Some("wire" | "inbound" | "outbound")), "{frame}");
             if frame.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }

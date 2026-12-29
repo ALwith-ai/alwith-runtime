@@ -29,6 +29,10 @@ pub type EngineStart = Box<dyn Fn(Lines) -> Lines + Send + Sync>;
 
 const PIPE_BYTES: usize = 64 * 1024;
 
+/// The events that repeat an agent's frames as they were written. An app is given what the Runtime made of each
+/// frame, an answer, a notification or a request of the agent's, and not the frame again beside it.
+const RAW_FRAMES: [&str; 3] = [r#"{"type":"wire""#, r#"{"type":"inbound""#, r#"{"type":"outbound""#];
+
 /// An engine linked into the app. It is started when it is first held and then lives as long as the app, so
 /// letting go of it only stops listening to it.
 struct Engine {
@@ -172,7 +176,9 @@ impl Embedded {
                     tokio::spawn(async move {
                         let mut answered = BufReader::new(answered).lines();
                         while let Ok(Some(line)) = answered.next_line().await {
-                            told(line);
+                            if !RAW_FRAMES.iter().any(|event| line.starts_with(event)) {
+                                told(line);
+                            }
                         }
                     });
                     alwith_runtime_stdio::serve(server, BufReader::new(asked), answers, std::future::pending()).await

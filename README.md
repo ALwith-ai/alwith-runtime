@@ -93,7 +93,7 @@ operation access from ordinary clients and disconnects affected clients if their
 
 ## Inside an app
 
-A phone starts no processes, so there the Runtime is a library the app links: `crates/runtime-embed`, a static or a dynamic library with three functions, declared in `crates/runtime-embed/include/alwith_runtime.h`. The app speaks the same protocol to it as a desktop does over stdio, one JSON object a line each way.
+A phone starts no processes, so there the Runtime is a library the app links: `crates/runtime-embed`, a static or a dynamic library with three functions, declared in `crates/runtime-embed/include/alwith_runtime.h`. The app speaks the same protocol to it as a desktop does over stdio, one JSON object a line each way; the events that repeat an agent's frames as written (`wire`, `inbound`, `outbound`) are left out.
 
 - `alwith_runtime_start(storage, receive, context)` starts it; `receive` gets each line it sends.
 - `alwith_runtime_send(runtime, line)` gives it a line.
