@@ -30,3 +30,7 @@ uuid = { version = "1", features = ["v4"] }
 alwith-runtime-fixture = { path = "../runtime-fixture" }
 alwith-runtime-stdio = { path = "../runtime-stdio" }
 tempfile = "3"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# An app in the App Store may not ask the system about other processes.
+sysinfo = { version = "0.40", features = ["apple-app-store"] }
