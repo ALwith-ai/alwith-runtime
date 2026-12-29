@@ -965,6 +965,7 @@ mod tests {
         assert_eq!(echoed, Some(serde_json::json!({ "x": 1 })));
         assert_eq!(listed.unwrap()[0]["name"], "echo");
         assert_eq!(failed.unwrap(), "unknown nope");
+        ModuleExtension(Arc::clone(&host)).shutdown().await;
     }
 
     #[tokio::test]
