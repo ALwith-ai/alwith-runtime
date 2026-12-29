@@ -5,6 +5,10 @@
 //! outlives the connections it runs over. The handshake names the protocol and the token the same
 //! way the Runtime's own protocol does: `Sec-WebSocket-Protocol: alwith-acp-link-v1,
 //! alwith-auth.<token>`. Whatever follows `?` in the URL goes to [`AcpAccess::grant`] as it is.
+//!
+//! Behind a gateway the route is served as it is and the gateway's certificate is the public kind.
+//! A machine reached directly presents a certificate of its own ([`AcpIdentity`]), and the other
+//! side is told its fingerprint with the token ([`pinned`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,7 +26,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::service::TowerToHyperService;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::codec::{FramedRead, LinesCodec};
@@ -33,6 +44,9 @@ pub const ACP_PROTOCOL: &str = "alwith-acp-link-v1";
 /// How often each side of a connection says it is still there. A side that hears nothing for three
 /// of these gives the connection up; the link goes on over the next one.
 pub const ACP_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// How long a connection may take to finish its TLS handshake.
+const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// A link line plus what WebSocket puts around it.
 const MAX_FRAME_BYTES: usize = MAX_MESSAGE_BYTES + 64;
@@ -117,6 +131,142 @@ impl AcpEntry {
     pub fn router(self) -> Router {
         Router::new().route("/acp", get(upgrade)).with_state(self)
     }
+
+    /// Ends every link here: the other sides see their agents end.
+    pub fn end_links(&self) {
+        self.links.end_all();
+    }
+
+    /// The route over TLS on `listener`, presenting `identity`, until `stopped` completes. Connections that
+    /// are open then go on; their links end with [`AcpEntry::end_links`].
+    pub fn serve_tls(
+        self, listener: TcpListener, identity: &AcpIdentity, stopped: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<impl Future<Output = ()> + Send + 'static, String> {
+        let acceptor = identity.acceptor()?;
+        let router = self.router();
+        Ok(async move {
+            tokio::pin!(stopped);
+            loop {
+                let socket = tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok((socket, _)) => socket,
+                        Err(error) => {
+                            // Out of descriptors, mostly: the next accept would fail the same way at once.
+                            log::warn!("Runtime ACP: accept: {error}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            continue;
+                        }
+                    },
+                    _ = &mut stopped => break,
+                };
+                let (acceptor, router) = (acceptor.clone(), router.clone());
+                tokio::spawn(async move {
+                    let Ok(Ok(secured)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(socket)).await else {
+                        return;
+                    };
+                    let served = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(TokioIo::new(secured), TowerToHyperService::new(router))
+                        .await;
+                    if let Err(error) = served {
+                        log::debug!("Runtime ACP: connection: {error}");
+                    }
+                });
+            }
+        })
+    }
+}
+
+/// The certificate an address of this machine's own presents. No authority vouches for it: whoever lets the
+/// other side in tells it the fingerprint, along with the token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcpIdentity {
+    /// PEM.
+    pub certificate: String,
+    /// PEM. As secret as the token.
+    pub key: String,
+}
+
+impl AcpIdentity {
+    pub fn generate() -> Result<Self, String> {
+        let certified = rcgen::generate_simple_self_signed(vec!["alwith-runtime".to_string()])
+            .map_err(|error| format!("certificate: {error}"))?;
+        Ok(Self { certificate: certified.cert.pem(), key: certified.signing_key.serialize_pem() })
+    }
+
+    fn certificate(&self) -> Result<CertificateDer<'static>, String> {
+        CertificateDer::from_pem_slice(self.certificate.as_bytes()).map_err(|error| format!("certificate: {error}"))
+    }
+
+    /// What the other side checks the certificate against: its SHA-256, in hex.
+    pub fn fingerprint(&self) -> Result<String, String> {
+        Ok(hex::encode(Sha256::digest(self.certificate()?)))
+    }
+
+    fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor, String> {
+        let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes()).map_err(|error| format!("key: {error}"))?;
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|error| error.to_string())?
+                .with_no_client_auth()
+                .with_single_cert(vec![self.certificate()?], key)
+                .map_err(|error| error.to_string())?;
+        Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+    }
+}
+
+/// Accepts the one certificate it was told of, and that the other side holds its key.
+#[derive(Debug)]
+struct Pinned {
+    fingerprint: Vec<u8>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self, end_entity: &CertificateDer<'_>, _intermediates: &[CertificateDer<'_>], _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8], _now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if Sha256::digest(end_entity).as_slice() == self.fingerprint {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self, message: &[u8], certificate: &CertificateDer<'_>, signature: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self, message: &[u8], certificate: &CertificateDer<'_>, signature: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// For [`dial_ws`]: trusts the certificate with this fingerprint ([`AcpIdentity::fingerprint`]) and no other,
+/// whatever name it carries.
+pub fn pinned(fingerprint: &str) -> Result<Arc<rustls::ClientConfig>, String> {
+    let fingerprint = hex::decode(fingerprint).map_err(|error| format!("fingerprint: {error}"))?;
+    if fingerprint.len() != 32 {
+        return Err("fingerprint: not a SHA-256".into());
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let algorithms = provider.signature_verification_algorithms;
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pinned { fingerprint, algorithms }))
+        .with_no_client_auth();
+    Ok(Arc::new(config))
 }
 
 async fn upgrade(
@@ -558,6 +708,38 @@ for line in sys.stdin:
 
         // A certificate nobody vouched for is refused.
         assert!(dial_ws(url, "word".into(), None, ACP_KEEPALIVE)().await.is_err());
+    }
+
+    // A machine reached directly: the entry serves TLS itself with a certificate of its own, and the other side
+    // trusts that one certificate by its fingerprint. Ending the links ends the agent the other side holds.
+    #[tokio::test]
+    async fn a_machine_serves_tls_itself_and_is_trusted_by_fingerprint() {
+        let (_host, _access, _port, entry, _notices) = serving_with_notices(ACP_KEEPALIVE).await;
+        let identity = AcpIdentity::generate().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://127.0.0.1:{}/acp", listener.local_addr().unwrap().port());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = entry.clone().serve_tls(listener, &identity, async { drop(stopped.await) }).unwrap();
+        let serving = tokio::spawn(serving);
+
+        let trusting = pinned(&identity.fingerprint().unwrap()).unwrap();
+        let client = runtime();
+        let answer = drive(&client, dial_ws(url.clone(), "word".into(), Some(trusting.clone()), ACP_KEEPALIVE)).await;
+        assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
+
+        // Another certificate at the same address, or no word about any, is refused.
+        let other = pinned(&AcpIdentity::generate().unwrap().fingerprint().unwrap()).unwrap();
+        assert!(dial_ws(url.clone(), "word".into(), Some(other), ACP_KEEPALIVE)().await.is_err());
+        assert!(dial_ws(url.clone(), "word".into(), None, ACP_KEEPALIVE)().await.is_err());
+        assert!(pinned("abcd").is_err());
+
+        stop.send(()).unwrap();
+        serving.await.unwrap();
+        entry.end_links();
+        while !client.agent_snapshots().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(dial_ws(url, "word".into(), Some(trusting), ACP_KEEPALIVE)().await.is_err());
     }
 
     // A connection whose other side has gone silent is given up; one that answers is kept.

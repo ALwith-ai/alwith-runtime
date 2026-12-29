@@ -276,6 +276,7 @@ struct HostedLink {
     transports: mpsc::Sender<Transport>,
     received: Arc<AtomicU64>,
     connected: watch::Receiver<bool>,
+    end: watch::Sender<bool>,
 }
 
 /// The accepting side: the links other machines opened here. A link outlives its connections and
@@ -304,6 +305,14 @@ impl LinkHost {
         links.get(&(peer.to_string(), link)).map(|hosted| *hosted.connected.borrow())
     }
 
+    /// Ends every link here, as each one's own side: the other sides hear of it on their connections, or the
+    /// next time they bring one.
+    pub fn end_all(&self) {
+        for hosted in self.links.lock().expect("links lock poisoned").values() {
+            hosted.end.send_replace(true);
+        }
+    }
+
     /// Take one connection from `peer`, who the caller has already made sure it is. A new link is
     /// handed to `open` as the stream the application speaks on, with the link's id and whether the link has a
     /// connection right now; a connection
@@ -327,17 +336,15 @@ impl LinkHost {
             let (side, received) = side(self.outbox_limit);
             let key = (peer.to_string(), link);
             let (connected, is_connected) = watch::channel(false);
+            let (end, ended) = watch::channel(false);
             self.links
                 .lock()
                 .expect("links lock poisoned")
-                .insert(key.clone(), HostedLink { transports, received, connected: is_connected.clone() });
+                .insert(key.clone(), HostedLink { transports, received, connected: is_connected.clone(), end });
             let host = Arc::clone(self);
-            // `stop` is the dialing side's to call.
-            let (stop, stopped) = watch::channel(false);
             let abandon_after = Some(self.abandon_after);
             tokio::spawn(async move {
-                run_side(stream, incoming, side, Arc::new(Notify::new()), connected, stopped, abandon_after).await;
-                drop(stop);
+                run_side(stream, incoming, side, Arc::new(Notify::new()), connected, ended, abandon_after).await;
                 host.links.lock().expect("links lock poisoned").remove(&key);
             });
             open(link, app, is_connected);
@@ -562,6 +569,27 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(10), far.read_to_end(&mut rest)).await;
         assert_eq!(read.expect("the stream ends").unwrap(), 0);
         drop(near);
+    }
+
+    // The accepting side stops taking part: both applications see their streams end, and the link is gone.
+    #[tokio::test]
+    async fn the_accepting_side_ends_every_link() {
+        let (network, mut links) = Network::new(LINK_OUTBOX_BYTES);
+        let (mut near, mut connected) = dial_link(network.dial(), Duration::from_millis(10), LINK_OUTBOX_BYTES);
+        let (link, mut far) = tokio::time::timeout(Duration::from_secs(10), links.recv()).await.unwrap().unwrap();
+        connected.wait_for(|connected| *connected).await.unwrap();
+        let host = Arc::clone(&network.host.lock().unwrap());
+        assert_eq!(host.links("peer"), vec![link]);
+
+        host.end_all();
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), far.read_to_end(&mut rest)).await;
+        assert_eq!(read.expect("the accepting stream ends").unwrap(), 0);
+        let read = tokio::time::timeout(Duration::from_secs(10), near.output.read_to_end(&mut rest)).await;
+        assert_eq!(read.expect("the dialing stream ends").unwrap(), 0);
+        while !host.links("peer").is_empty() {
+            tokio::task::yield_now().await;
+        }
     }
 
     // More waits for the other side than a side may keep: the link ends rather than grow without bound.

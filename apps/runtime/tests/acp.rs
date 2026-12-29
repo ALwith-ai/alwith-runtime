@@ -139,3 +139,47 @@ async fn one_program_serves_acp_next_to_stdio_and_another_holds_its_agent() {
     let states = far.call("runStates", Value::Null).await.unwrap();
     assert_eq!((&states[0]["sessionId"], &states[0]["owner"]), (&json!("s1"), &json!("remote:1")));
 }
+
+// The host decides while it runs: nothing is served until it asks, what is served is TLS under a certificate of
+// its own that the other program trusts by fingerprint, and taking it back ends what the other program holds.
+#[tokio::test]
+async fn a_running_program_starts_and_stops_serving_acp_when_its_host_says() {
+    let mut far = Program::start(&[], &[]).await;
+    assert_eq!(far.call("acpServing", Value::Null).await.unwrap(), Value::Null);
+    // A host that has no certificate yet says so with `null`, and keeps the one it is answered.
+    let serve = json!({
+        "address": "127.0.0.1:0", "token": "word", "launch": { "engine": "fake", "provider": "theirs" }, "identity": null
+    });
+    let served = far.call("acpServe", serve.clone()).await.unwrap();
+    let (address, fingerprint) = (served["address"].as_str().unwrap(), served["fingerprint"].as_str().unwrap());
+    assert_eq!(
+        far.call("acpServing", Value::Null).await.unwrap(),
+        json!({ "address": address, "fingerprint": fingerprint, "links": [] })
+    );
+    assert!(far.call("acpServe", serve.clone()).await.unwrap_err()["message"].as_str().unwrap().contains("already"));
+
+    let mut near = Program::start(&[], &[]).await;
+    let remote = json!({ "url": format!("wss://{address}/acp"), "token": "word", "fingerprint": fingerprint });
+    near.call("start", json!({ "agentId": "far", "launch": { "remote": remote, "engine": "fake" } })).await.unwrap();
+    let opened = near
+        .call("acpRequest", json!({ "agentId": "far", "method": "session/new", "params": { "cwd": "/" } }))
+        .await
+        .unwrap();
+    assert_eq!(opened, json!({ "sessionId": "s1" }));
+    assert_eq!(far.call("acpServing", Value::Null).await.unwrap()["links"], json!([{ "link": 1, "connected": true }]));
+    assert_eq!(far.call("agents", Value::Null).await.unwrap()[0]["agentId"], json!("acp"));
+
+    assert_eq!(far.call("acpStop", Value::Null).await.unwrap(), Value::Null);
+    assert_eq!(far.call("acpServing", Value::Null).await.unwrap(), Value::Null);
+    while near.call("agents", Value::Null).await.unwrap() != json!([]) {
+        tokio::task::yield_now().await;
+    }
+    while far.call("agents", Value::Null).await.unwrap() != json!([]) {
+        tokio::task::yield_now().await;
+    }
+
+    // Served again under the identity the host kept, the fingerprint is the one the other side was told.
+    let mut again = serve;
+    again["identity"] = served["identity"].clone();
+    assert_eq!(far.call("acpServe", again).await.unwrap()["fingerprint"], json!(fingerprint));
+}

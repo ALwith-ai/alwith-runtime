@@ -18,6 +18,13 @@
 //! directories) limits where sessions may be opened. A `launch` with `remote` holds such an agent from this side:
 //! `{ "remote": { "url": "wss://host/acp", "token": "..." }, "engine": "codex", "provider": "...", "model": "..." }`.
 //!
+//! A host that decides while it runs asks instead: `acpServe` with `{ "address": "IP:PORT", "token", "launch",
+//! "roots"?, "identity"? }` serves the same over TLS with a certificate of this machine's own and answers
+//! `{ "address", "fingerprint", "identity" }`; the host keeps `identity` and hands it back the next time, so the
+//! fingerprint stays what the other side was told. That side adds it to its launch: `"remote": { "url":
+//! "wss://IP:PORT/acp", "token", "fingerprint" }`. `acpStop` takes it all back: no new connections, every link
+//! ended, the agent stopped. `acpServing` says what is served and which links there are.
+//!
 //! Engine table `ALWITH_RUNTIME_ENGINES` (JSON):
 //! ```json
 //! { "codex": { "command": "/path/codex-acp-v2", "args": [], "env": { "CODEX_PATH": "/path/codex" } } }
@@ -37,13 +44,14 @@ use alwith_runtime_core::{
     ResponseError, Runtime, dial_link,
 };
 use alwith_runtime_modules::{ModuleExtension, ModuleHost};
-use alwith_runtime_ws::acp::{ACP_KEEPALIVE, AcpAccess, AcpEntry, dial_ws};
-use alwith_runtime_ws::{AgentLauncher, RuntimeCommand, RuntimeServer, execute};
+use alwith_runtime_ws::acp::{ACP_KEEPALIVE, AcpAccess, AcpEntry, AcpIdentity, dial_ws, pinned};
+use alwith_runtime_ws::{AgentLauncher, ConnectionState, Extension, RuntimeCommand, RuntimeServer, execute};
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use tokio::sync::{Notify, mpsc, oneshot};
 
 #[derive(Clone, Debug, Deserialize)]
 struct EngineSpec {
@@ -97,6 +105,8 @@ struct RemoteParams {
 struct RemoteAddress {
     url: String,
     token: String,
+    /// The certificate the address presents, when it is a machine's own and no authority's.
+    fingerprint: Option<String>,
 }
 
 /// `--acp`: one agent for every link, started with `launch` when the first link opens and again if it has exited.
@@ -110,11 +120,13 @@ struct SharedAgent {
 }
 
 const SHARED_AGENT: &str = "acp";
+/// Every link of the one token belongs to this peer.
+const SHARED_PEER: &str = "remote";
 
 #[async_trait]
 impl AcpAccess for SharedAgent {
     fn peer(&self, token: &str) -> Option<String> {
-        (token == self.token).then(|| "remote".to_string())
+        (token == self.token).then(|| SHARED_PEER.to_string())
     }
 
     async fn grant(&self, peer: &str, link: u64, _request: &str) -> Result<AcpGrant, String> {
@@ -125,6 +137,122 @@ impl AcpAccess for SharedAgent {
             self.runtime.start(SHARED_AGENT.to_string(), metadata, &mut command).await?;
         }
         Ok(AcpGrant { roots: self.roots.clone(), ..AcpGrant::new(SHARED_AGENT, format!("{peer}:{link}")) })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServeParams {
+    address: SocketAddr,
+    token: String,
+    launch: Value,
+    #[serde(default)]
+    roots: Vec<std::path::PathBuf>,
+    identity: Option<AcpIdentity>,
+}
+
+/// What `acpServe` set up, for `acpStop` to take back.
+struct Serving {
+    address: SocketAddr,
+    fingerprint: String,
+    entry: AcpEntry,
+    stop: oneshot::Sender<()>,
+}
+
+/// The host's own methods on top of the modules': ACP for other machines, turned on and off while running.
+struct HostExtension {
+    modules: ModuleExtension,
+    runtime: Arc<Runtime>,
+    launcher: Arc<TableLauncher>,
+    serving: tokio::sync::Mutex<Option<Serving>>,
+}
+
+impl HostExtension {
+    async fn serve(&self, params: ServeParams) -> Result<Value, String> {
+        let mut serving = self.serving.lock().await;
+        if let Some(current) = serving.as_ref() {
+            return Err(format!("ACP is already served at {}", current.address));
+        }
+        if params.token.is_empty() {
+            return Err("token must not be empty".into());
+        }
+        let identity = match params.identity {
+            Some(identity) => identity,
+            None => AcpIdentity::generate()?,
+        };
+        let fingerprint = identity.fingerprint()?;
+        let access = Arc::new(SharedAgent {
+            runtime: Arc::clone(&self.runtime),
+            launcher: Arc::clone(&self.launcher),
+            token: params.token,
+            launch: params.launch,
+            roots: params.roots,
+            starting: tokio::sync::Mutex::new(()),
+        });
+        let entry =
+            AcpEntry::new(Arc::clone(&self.runtime), access, LINK_OUTBOX_BYTES, LINK_ABANDONED_AFTER, ACP_KEEPALIVE);
+        let listener =
+            TcpListener::bind(params.address).await.map_err(|error| format!("{}: {error}", params.address))?;
+        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(entry.clone().serve_tls(listener, &identity, async { drop(stopped.await) })?);
+        log::info!("serving ACP to other machines at wss://{address}/acp");
+        *serving = Some(Serving { address, fingerprint: fingerprint.clone(), entry, stop });
+        Ok(json!({ "address": address.to_string(), "fingerprint": fingerprint, "identity": identity }))
+    }
+
+    async fn stop(&self) -> Result<Value, String> {
+        let Some(serving) = self.serving.lock().await.take() else { return Ok(Value::Null) };
+        // The listener may already be gone with its task; the links are what must end.
+        let _ = serving.stop.send(());
+        serving.entry.end_links();
+        if self.runtime.agent_owner(SHARED_AGENT).is_some() {
+            self.runtime.stop(SHARED_AGENT)?;
+        }
+        log::info!("no longer serving ACP at {}", serving.address);
+        Ok(Value::Null)
+    }
+
+    async fn status(&self) -> Value {
+        let serving = self.serving.lock().await;
+        let Some(serving) = serving.as_ref() else { return Value::Null };
+        let hosted = serving.entry.links();
+        let mut links: Vec<u64> = hosted.links(SHARED_PEER);
+        links.sort_unstable();
+        let links: Vec<Value> = links
+            .into_iter()
+            .filter_map(|link| Some(json!({ "link": link, "connected": hosted.is_connected(SHARED_PEER, link)? })))
+            .collect();
+        json!({ "address": serving.address.to_string(), "fingerprint": serving.fingerprint, "links": links })
+    }
+}
+
+#[async_trait]
+impl Extension for HostExtension {
+    fn connect(&self, owner_id: &str, events: mpsc::Sender<String>, disconnect: Arc<Notify>) -> ConnectionState {
+        self.modules.connect(owner_id, events, disconnect)
+    }
+
+    async fn call(
+        &self, owner_id: &str, connection: &ConnectionState, method: &str, params: Value,
+    ) -> Result<Option<Value>, ResponseError> {
+        match method {
+            "acpServe" => {
+                let params = serde_json::from_value(params).map_err(ResponseError::invalid_params)?;
+                self.serve(params).await.map(Some).map_err(ResponseError::runtime)
+            }
+            "acpStop" => self.stop().await.map(Some).map_err(ResponseError::runtime),
+            "acpServing" => Ok(Some(self.status().await)),
+            _ => self.modules.call(owner_id, connection, method, params).await,
+        }
+    }
+
+    async fn disconnect(&self, connection: &ConnectionState) {
+        self.modules.disconnect(connection).await;
+    }
+
+    async fn shutdown(&self) {
+        self.modules.shutdown().await;
     }
 }
 
@@ -197,7 +325,8 @@ impl AgentLauncher for TableLauncher {
         }
         let params: RemoteParams =
             serde_json::from_value(params.clone()).map_err(|error| format!("start params: {error}"))?;
-        let dial = dial_ws(params.remote.url, params.remote.token, None, ACP_KEEPALIVE);
+        let trusted = params.remote.fingerprint.as_deref().map(pinned).transpose()?;
+        let dial = dial_ws(params.remote.url, params.remote.token, trusted, ACP_KEEPALIVE);
         let (stream, _) = dial_link(dial, LINK_RETRY, LINK_OUTBOX_BYTES);
         Ok(Some((
             stream,
@@ -358,7 +487,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (the app's node_modules).
     let modules_dir = env::var_os("ALWITH_MODULES_DIR").map(std::path::PathBuf::from);
     let module_host = ModuleHost::new(Arc::clone(&runtime), env!("CARGO_PKG_VERSION"));
-    let extension = Arc::new(ModuleExtension(Arc::clone(&module_host)));
     let launch_resolver = env::var("ALWITH_RUNTIME_LAUNCH_RESOLVER").ok();
     let launcher = Arc::new(TableLauncher {
         engines,
@@ -388,6 +516,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    let extension = Arc::new(HostExtension {
+        modules: ModuleExtension(Arc::clone(&module_host)),
+        runtime: Arc::clone(&runtime),
+        launcher: Arc::clone(&launcher),
+        serving: tokio::sync::Mutex::new(None),
+    });
     let server = RuntimeServer::new(runtime, launcher, extension, token);
     if let Some(dir) = &modules_dir {
         let host = &module_host;
