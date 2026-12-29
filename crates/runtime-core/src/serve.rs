@@ -6,7 +6,7 @@
 //! A connection that ends lets go of its sessions and nothing else: the agent runs on, a turn goes
 //! on, and a request for permission waits for whoever holds the session next.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -58,8 +58,8 @@ struct Served {
     lines: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// The sessions this connection opened, and whether it holds each now.
     sessions: Mutex<HashMap<String, bool>>,
-    /// The sessions the agent listed to this connection inside what it was granted.
-    listed: Mutex<HashSet<String>>,
+    /// The sessions the agent listed to this connection inside what it was granted, each with its directory.
+    listed: Mutex<HashMap<String, String>>,
     agent_exited: watch::Sender<bool>,
 }
 
@@ -163,7 +163,7 @@ impl Runtime {
             grant,
             lines: Mutex::new(Some(lines)),
             sessions: Mutex::new(HashMap::new()),
-            listed: Mutex::new(HashSet::new()),
+            listed: Mutex::new(HashMap::new()),
             agent_exited,
         });
         let sink: Arc<dyn RuntimeEventSink> = served.clone();
@@ -296,12 +296,11 @@ impl Runtime {
                                         .is_some_and(|cwd| served.within_roots(cwd))
                                 });
                                 let mut listed = served.listed.lock().expect("served listed lock poisoned");
-                                listed.extend(
-                                    sessions
-                                        .iter()
-                                        .filter_map(|session| session.get("sessionId").and_then(Value::as_str))
-                                        .map(String::from),
-                                );
+                                listed.extend(sessions.iter().filter_map(|session| {
+                                    let id = session.get("sessionId").and_then(Value::as_str)?;
+                                    let directory = session.get("cwd").and_then(Value::as_str)?;
+                                    Some((id.to_string(), directory.to_string()))
+                                }));
                             }
                             page
                         });
@@ -320,6 +319,16 @@ impl Runtime {
                     })?;
                     params["cwd"] = json!(directory);
                 }
+                // A session it names without a directory is opened where that session lives.
+                if method != "session/new" && params.get("cwd").is_none_or(Value::is_null) {
+                    let source = source.as_deref().ok_or_else(|| ResponseError::invalid_params("missing sessionId"))?;
+                    // One it was shown is known with its directory; any other is looked up.
+                    let shown = served.listed.lock().expect("served listed lock poisoned").get(source).cloned();
+                    params["cwd"] = json!(match shown {
+                        Some(directory) => directory,
+                        None => self.listed_directory(agent_id, source, holder).await?,
+                    });
+                }
                 if let Some(directory) = params.get("cwd").and_then(Value::as_str)
                     && !served.within_roots(directory)
                 {
@@ -329,7 +338,7 @@ impl Runtime {
                     let source = source.as_deref().ok_or_else(|| ResponseError::invalid_params("missing sessionId"))?;
                     // One it opened or was already shown is known to lie inside; any other is looked up.
                     let known = served.sessions.lock().expect("served sessions lock poisoned").contains_key(source)
-                        || served.listed.lock().expect("served listed lock poisoned").contains(source);
+                        || served.listed.lock().expect("served listed lock poisoned").contains_key(source);
                     if !known && !served.within_roots(&self.listed_directory(agent_id, source, holder).await?) {
                         return Err(ResponseError::invalid_params(format!(
                             "session {source} is not open to this connection"
@@ -635,6 +644,11 @@ mod tests {
         let states = host.run_states();
         let opened = states.iter().find(|session| session.session_id == "s1").expect("the session is recorded");
         assert_eq!(Some(opened.cwd.as_str()), offered.path().to_str());
+
+        say(&mut remote, json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s1"}})).await;
+        assert!(hear(&mut remote).await.get("result").is_some());
+        say(&mut remote, json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"none"}})).await;
+        assert!(hear(&mut remote).await["error"]["message"].as_str().expect("refusal").contains("lists no session"));
 
         let (mut bare, _served) = connect(&host, "other");
         say(&mut bare, json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}})).await;
