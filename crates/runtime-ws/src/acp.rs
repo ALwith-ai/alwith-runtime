@@ -461,7 +461,9 @@ pub struct Relayed {
 /// the other side's grant reads after `?`). `tls` replaces the public certificate roots, for an
 /// address that presents a certificate of its own. A machine that is also met at a relay is tried at its
 /// address first, each time, and met at the relay when the address is not reached: it presents its
-/// certificate there as it does at its address, so `tls` trusts it either way.
+/// certificate there as it does at its address, so `tls` trusts it either way. A connection through the
+/// relay is given up once the machine answers at the address again, which is asked every two `keepalive`s,
+/// so the link goes on over the address.
 pub fn dial_ws(
     url: String, token: String, tls: Option<Arc<rustls::ClientConfig>>, relayed: Option<Relayed>, keepalive: Duration,
 ) -> LinkDial {
@@ -486,9 +488,27 @@ pub fn dial_ws(
             }
             let tls =
                 tls.ok_or_else(|| std::io::Error::other("a machine met at a relay is trusted by its fingerprint"))?;
-            let name = request.uri().host().unwrap_or_default().to_string();
+            // An IPv6 address is written between brackets in a URL, and without them as a name.
+            let host = request.uri().host().unwrap_or_default().to_string();
+            let address = format!("{host}:{}", request.uri().port_u16().unwrap_or(443));
+            let name = host.trim_start_matches('[').trim_end_matches(']').to_string();
             let name = ServerName::try_from(name).map_err(std::io::Error::other)?;
-            let stream = crate::relay::join_relay(&relay, &machine).await?;
+            let (stream, met) = crate::relay::join_relay(&relay, &machine).await?;
+            // The address answers when it is the machine that does: something else may listen there, on
+            // another network, and would be left for the relay again at once.
+            let (connector, named) = (tokio_rustls::TlsConnector::from(tls.clone()), name.clone());
+            tokio::spawn(async move {
+                while !met.is_finished() {
+                    tokio::time::sleep(keepalive * 2).await;
+                    let answers = async {
+                        let socket = tokio::net::TcpStream::connect(&address).await.ok()?;
+                        connector.connect(named.clone(), socket).await.ok()
+                    };
+                    if let Ok(Some(_)) = tokio::time::timeout(DIRECT, answers).await {
+                        met.abort();
+                    }
+                }
+            });
             let secured = tokio::time::timeout(HANDSHAKE, tokio_rustls::TlsConnector::from(tls).connect(name, stream))
                 .await
                 .map_err(std::io::Error::other)??;
@@ -944,6 +964,49 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // A machine met at the relay because its address did not answer is reached at the address again once it
+    // does: the connection through the relay is given up, and the next one needs no relay.
+    #[tokio::test]
+    async fn a_connection_through_the_relay_gives_way_to_the_address() {
+        use tokio::io::AsyncReadExt;
+        let keepalive = Duration::from_millis(100);
+        let (_host, _access, _port, entry, _notices) = serving_with_notices(keepalive).await;
+        let identity = AcpIdentity::generate().unwrap();
+        let fingerprint = identity.fingerprint().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let relaying =
+            tokio::spawn(
+                async move { axum::serve(listener, crate::relay::relay_router(ACP_KEEPALIVE)).await.unwrap() },
+            );
+        let address = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let standing = tokio::spawn(entry.clone().serve_relayed(relay.clone(), &identity).unwrap());
+        let dial = dial_ws(
+            format!("wss://{address}/acp"),
+            "word".into(),
+            Some(pinned(&fingerprint).unwrap()),
+            Some(Relayed { relay, machine: fingerprint }),
+            keepalive,
+        );
+        let (mut reader, _writer) = loop {
+            match dial().await {
+                Ok(link) => break link,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+
+        // The address answers now, and the connection through the relay ends by itself.
+        let listener = TcpListener::bind(address).await.unwrap();
+        tokio::spawn(entry.clone().serve_tls(listener, &identity, std::future::pending()).unwrap());
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_to_end(&mut rest)).await.unwrap().unwrap();
+
+        // With no relay left, the machine is reached all the same.
+        standing.abort();
+        relaying.abort();
+        assert!(dial().await.is_ok());
     }
 
     // A connection whose other side has gone silent is given up; one that answers is kept.

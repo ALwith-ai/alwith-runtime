@@ -222,11 +222,12 @@ async fn carry(one: WebSocket, other: WebSocket) {
 }
 
 /// A connection to the relay as one stream of bytes, a binary message a chunk. The connection is given up when
-/// the stream is dropped or ends, and the stream ends when the connection does.
-async fn meet(url: String) -> std::io::Result<DuplexStream> {
+/// the stream is dropped or ends, or what is returned beside it is aborted, and the stream ends when the
+/// connection does.
+async fn meet(url: String) -> std::io::Result<(DuplexStream, tokio::task::AbortHandle)> {
     let (socket, _) = tokio_tungstenite::connect_async(url).await.map_err(std::io::Error::other)?;
     let (near, far) = tokio::io::duplex(4 * CHUNK);
-    tokio::spawn(async move {
+    let carrying = tokio::spawn(async move {
         let (mut sink, mut stream) = socket.split();
         let (mut reader, mut writer) = tokio::io::split(far);
         let mut chunk = vec![0; CHUNK];
@@ -253,12 +254,14 @@ async fn meet(url: String) -> std::io::Result<DuplexStream> {
         }
         let _ = sink.close().await;
     });
-    Ok(near)
+    Ok((near, carrying.abort_handle()))
 }
 
 /// Comes to `relay` for the machine with this fingerprint. The stream is the one that machine would have been
-/// reached over directly: TLS is still to be spoken on it.
-pub(crate) async fn join_relay(relay: &str, machine: &str) -> std::io::Result<DuplexStream> {
+/// reached over directly: TLS is still to be spoken on it. Aborting what comes with it leaves the relay.
+pub(crate) async fn join_relay(
+    relay: &str, machine: &str,
+) -> std::io::Result<(DuplexStream, tokio::task::AbortHandle)> {
     meet(format!("{relay}/v1/join?machine={machine}")).await
 }
 
@@ -303,7 +306,7 @@ pub(crate) async fn stand(
                                 let (url, arrived) = (format!("{relay}/v1/accept?connection={connection}"), arrived.clone());
                                 tokio::spawn(async move {
                                     match meet(url).await {
-                                        Ok(stream) => arrived(stream),
+                                        Ok((stream, _)) => arrived(stream),
                                         Err(error) => log::debug!("relay: accept: {error}"),
                                     }
                                 });
