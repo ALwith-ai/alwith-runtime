@@ -8,7 +8,8 @@
 //!
 //! Behind a gateway the route is served as it is and the gateway's certificate is the public kind.
 //! A machine reached directly presents a certificate of its own ([`AcpIdentity`]), and the other
-//! side is told its fingerprint with the token ([`pinned`]).
+//! side is told its fingerprint with the token ([`pinned`]). When the two do not reach each other they meet at
+//! a relay ([`crate::relay`]) and speak that same TLS through it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,9 @@ pub const ACP_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// How long a connection may take to finish its TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// How long a machine that is also met at a relay is tried directly first.
+const DIRECT: Duration = Duration::from_secs(3);
 
 /// A link line plus what WebSocket puts around it.
 const MAX_FRAME_BYTES: usize = MAX_MESSAGE_BYTES + 64;
@@ -160,20 +164,38 @@ impl AcpEntry {
                     },
                     _ = &mut stopped => break,
                 };
-                let (acceptor, router) = (acceptor.clone(), router.clone());
-                tokio::spawn(async move {
-                    let Ok(Ok(secured)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(socket)).await else {
-                        return;
-                    };
-                    let served = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                        .serve_connection_with_upgrades(TokioIo::new(secured), TowerToHyperService::new(router))
-                        .await;
-                    if let Err(error) = served {
-                        log::debug!("Runtime ACP: connection: {error}");
-                    }
-                });
+                tokio::spawn(secured(acceptor.clone(), router.clone(), socket));
             }
         })
+    }
+
+    /// The route for the machines that do not reach this one: it stands at `relay` under the fingerprint of
+    /// `identity` for as long as the future is polled, and serves each connection that comes there as it
+    /// serves one that came to its own address, presenting the same certificate.
+    pub fn serve_relayed(
+        self, relay: String, identity: &AcpIdentity,
+    ) -> Result<impl Future<Output = ()> + Send + 'static, String> {
+        let (acceptor, fingerprint) = (identity.acceptor()?, identity.fingerprint()?);
+        let router = self.router();
+        Ok(crate::relay::stand(relay, fingerprint, ACP_KEEPALIVE, LINK_RETRY, move |stream| {
+            tokio::spawn(secured(acceptor.clone(), router.clone(), stream));
+        }))
+    }
+}
+
+/// Serves the route to one connection, once it has spoken TLS.
+async fn secured<S>(acceptor: tokio_rustls::TlsAcceptor, router: Router, socket: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(Ok(secured)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(socket)).await else {
+        return;
+    };
+    let served = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+        .serve_connection_with_upgrades(TokioIo::new(secured), TowerToHyperService::new(router))
+        .await;
+    if let Err(error) = served {
+        log::debug!("Runtime ACP: connection: {error}");
     }
 }
 
@@ -403,12 +425,23 @@ where
     (Box::new(reader), Box::new(writer))
 }
 
+/// A relay a machine is also met at, and the fingerprint it stands there under.
+#[derive(Clone, Debug)]
+pub struct Relayed {
+    pub relay: String,
+    pub machine: String,
+}
+
 /// How to reach a Runtime that serves ACP at `url` (`ws://` or `wss://`, with `/acp` and whatever
 /// the other side's grant reads after `?`). `tls` replaces the public certificate roots, for an
-/// address that presents a certificate of its own.
-pub fn dial_ws(url: String, token: String, tls: Option<Arc<rustls::ClientConfig>>, keepalive: Duration) -> LinkDial {
+/// address that presents a certificate of its own. A machine that is also met at a relay is tried at its
+/// address first, each time, and met at the relay when the address is not reached: it presents its
+/// certificate there as it does at its address, so `tls` trusts it either way.
+pub fn dial_ws(
+    url: String, token: String, tls: Option<Arc<rustls::ClientConfig>>, relayed: Option<Relayed>, keepalive: Duration,
+) -> LinkDial {
     Arc::new(move || {
-        let (url, token, tls) = (url.clone(), token.clone(), tls.clone());
+        let (url, token, tls, relayed) = (url.clone(), token.clone(), tls.clone(), relayed.clone());
         Box::pin(async move {
             let mut request = url.into_client_request().map_err(std::io::Error::other)?;
             let protocols = format!("{ACP_PROTOCOL}, {AUTH_PREFIX}{token}").parse().map_err(std::io::Error::other)?;
@@ -416,23 +449,48 @@ pub fn dial_ws(url: String, token: String, tls: Option<Arc<rustls::ClientConfig>
             let limits = tungstenite::protocol::WebSocketConfig::default()
                 .max_message_size(Some(MAX_FRAME_BYTES))
                 .max_frame_size(Some(MAX_FRAME_BYTES));
-            let connector = tls.map(tokio_tungstenite::Connector::Rustls);
-            let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(request, Some(limits), false, connector)
+            let connector = tls.clone().map(tokio_tungstenite::Connector::Rustls);
+            let direct =
+                tokio_tungstenite::connect_async_tls_with_config(request.clone(), Some(limits), false, connector);
+            let Some(Relayed { relay, machine }) = relayed else {
+                let (socket, _) = direct.await.map_err(std::io::Error::other)?;
+                return Ok(carried(socket, keepalive));
+            };
+            if let Ok(Ok((socket, _))) = tokio::time::timeout(DIRECT, direct).await {
+                return Ok(carried(socket, keepalive));
+            }
+            let tls =
+                tls.ok_or_else(|| std::io::Error::other("a machine met at a relay is trusted by its fingerprint"))?;
+            let name = request.uri().host().unwrap_or_default().to_string();
+            let name = ServerName::try_from(name).map_err(std::io::Error::other)?;
+            let stream = crate::relay::join_relay(&relay, &machine).await?;
+            let secured = tokio::time::timeout(HANDSHAKE, tokio_rustls::TlsConnector::from(tls).connect(name, stream))
+                .await
+                .map_err(std::io::Error::other)??;
+            let (socket, _) = tokio_tungstenite::client_async_with_config(request, secured, Some(limits))
                 .await
                 .map_err(std::io::Error::other)?;
-            Ok(carry(
-                socket,
-                keepalive,
-                |line| tungstenite::Message::Text(line.into()),
-                || tungstenite::Message::Ping(Vec::new().into()),
-                |message| match message {
-                    tungstenite::Message::Text(text) => Heard::Line(text.to_string()),
-                    tungstenite::Message::Close(_) => Heard::Close,
-                    _ => Heard::Alive,
-                },
-            ))
+            Ok(carried(socket, keepalive))
         })
     })
+}
+
+/// A dialed WebSocket as the two byte streams of a link.
+fn carried<S>(socket: tokio_tungstenite::WebSocketStream<S>, keepalive: Duration) -> (LinkReader, LinkWriter)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    carry(
+        socket,
+        keepalive,
+        |line| tungstenite::Message::Text(line.into()),
+        || tungstenite::Message::Ping(Vec::new().into()),
+        |message| match message {
+            tungstenite::Message::Text(text) => Heard::Line(text.to_string()),
+            tungstenite::Message::Close(_) => Heard::Close,
+            _ => Heard::Alive,
+        },
+    )
 }
 
 /// The `launch` of an agent on another machine. The labels are for the run state, as they are for a process.
@@ -457,6 +515,8 @@ struct RemoteAddress {
     token: String,
     /// The certificate the address presents, when it is a machine's own and no authority's.
     fingerprint: Option<String>,
+    /// A relay the machine is also met at, under that fingerprint.
+    relay: Option<String>,
 }
 
 /// The agent a `launch` with `remote` names: one on another machine, held over a link that is restored when it
@@ -469,7 +529,12 @@ pub fn remote_agent(owner_id: &str, launch: &Value) -> Result<Option<(AgentStrea
     let params: RemoteParams =
         serde_json::from_value(launch.clone()).map_err(|error| format!("start params: {error}"))?;
     let trusted = params.remote.fingerprint.as_deref().map(pinned).transpose()?;
-    let dial = dial_ws(params.remote.url, params.remote.token, trusted, ACP_KEEPALIVE);
+    let relayed = match (params.remote.relay, &params.remote.fingerprint) {
+        (Some(relay), Some(machine)) => Some(Relayed { relay, machine: machine.clone() }),
+        (Some(_), None) => return Err("start params: a machine met at a relay is named by its fingerprint".into()),
+        (None, _) => None,
+    };
+    let dial = dial_ws(params.remote.url, params.remote.token, trusted, relayed, ACP_KEEPALIVE);
     let (stream, _) = dial_link(dial, LINK_RETRY, LINK_OUTBOX_BYTES);
     Ok(Some((
         stream,
@@ -577,14 +642,14 @@ mod tests {
     async fn a_runtime_reaches_another_over_websocket() {
         let (host, access, port) = serving(ACP_KEEPALIVE).await;
         let url = format!("ws://127.0.0.1:{port}/acp?project=demo");
-        let answer = drive(&runtime(), dial_ws(url.clone(), "word".into(), None, ACP_KEEPALIVE)).await;
+        let answer = drive(&runtime(), dial_ws(url.clone(), "word".into(), None, None, ACP_KEEPALIVE)).await;
         assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
         assert_eq!(*access.asked.lock().unwrap(), vec![("friend".to_string(), 1, "project=demo".to_string())]);
         let holder = host.run_states().into_iter().find(|state| state.session_id == "s1").unwrap().owner_id;
         assert_eq!(holder, "friend:1");
 
         // Without the word there is no connection at all.
-        assert!(dial_ws(url, "guess".into(), None, ACP_KEEPALIVE)().await.is_err());
+        assert!(dial_ws(url, "guess".into(), None, None, ACP_KEEPALIVE)().await.is_err());
     }
 
     // Nothing here is a process: the agent lives inside the Runtime that hosts it, as it does on a phone. The other
@@ -623,7 +688,7 @@ mod tests {
         let url = format!("ws://127.0.0.1:{}/acp", listener.local_addr().unwrap().port());
         tokio::spawn(async move { axum::serve(listener, entry.router()).await.unwrap() });
 
-        let answer = drive(&runtime(), dial_ws(url, "word".into(), None, ACP_KEEPALIVE)).await;
+        let answer = drive(&runtime(), dial_ws(url, "word".into(), None, None, ACP_KEEPALIVE)).await;
         assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
         let holder = host.run_states().into_iter().find(|state| state.session_id == "s1").unwrap().owner_id;
         assert_eq!(holder, "friend:1");
@@ -635,7 +700,7 @@ mod tests {
     async fn a_session_that_wants_an_absent_holder_sends_a_notice_that_names_nothing() {
         let (host, _access, port, entry, mut notices) = serving_with_notices(ACP_KEEPALIVE).await;
         // A network the test can take away: every connection goes through a relay that can be stopped.
-        let through = dial_ws(format!("ws://127.0.0.1:{port}/acp"), "word".into(), None, ACP_KEEPALIVE);
+        let through = dial_ws(format!("ws://127.0.0.1:{port}/acp"), "word".into(), None, None, ACP_KEEPALIVE);
         let down = Arc::new(tokio::sync::watch::channel(false).0);
         let relays = Arc::new(Mutex::new(Vec::new()));
         let dial: LinkDial = {
@@ -737,11 +802,11 @@ mod tests {
             .with_no_client_auth();
         let trusting = Arc::new(trusting);
         let url = format!("wss://localhost:{tls_port}/acp");
-        let answer = drive(&runtime(), dial_ws(url.clone(), "word".into(), Some(trusting), ACP_KEEPALIVE)).await;
+        let answer = drive(&runtime(), dial_ws(url.clone(), "word".into(), Some(trusting), None, ACP_KEEPALIVE)).await;
         assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
 
         // A certificate nobody vouched for is refused.
-        assert!(dial_ws(url, "word".into(), None, ACP_KEEPALIVE)().await.is_err());
+        assert!(dial_ws(url, "word".into(), None, None, ACP_KEEPALIVE)().await.is_err());
     }
 
     // A machine reached directly: the entry serves TLS itself with a certificate of its own, and the other side
@@ -758,13 +823,14 @@ mod tests {
 
         let trusting = pinned(&identity.fingerprint().unwrap()).unwrap();
         let client = runtime();
-        let answer = drive(&client, dial_ws(url.clone(), "word".into(), Some(trusting.clone()), ACP_KEEPALIVE)).await;
+        let answer =
+            drive(&client, dial_ws(url.clone(), "word".into(), Some(trusting.clone()), None, ACP_KEEPALIVE)).await;
         assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
 
         // Another certificate at the same address, or no word about any, is refused.
         let other = pinned(&AcpIdentity::generate().unwrap().fingerprint().unwrap()).unwrap();
-        assert!(dial_ws(url.clone(), "word".into(), Some(other), ACP_KEEPALIVE)().await.is_err());
-        assert!(dial_ws(url.clone(), "word".into(), None, ACP_KEEPALIVE)().await.is_err());
+        assert!(dial_ws(url.clone(), "word".into(), Some(other), None, ACP_KEEPALIVE)().await.is_err());
+        assert!(dial_ws(url.clone(), "word".into(), None, None, ACP_KEEPALIVE)().await.is_err());
         assert!(pinned("abcd").is_err());
 
         stop.send(()).unwrap();
@@ -773,7 +839,59 @@ mod tests {
         while !client.agent_snapshots().is_empty() {
             tokio::task::yield_now().await;
         }
-        assert!(dial_ws(url, "word".into(), Some(trusting), ACP_KEEPALIVE)().await.is_err());
+        assert!(dial_ws(url, "word".into(), Some(trusting), None, ACP_KEEPALIVE)().await.is_err());
+    }
+
+    // A machine nobody reaches at its address is met at a relay: it stands there under its fingerprint, and
+    // the other side speaks to it the TLS it would have spoken directly, trusting the same certificate. The
+    // relay lets through neither another certificate nor a machine that does not stand there.
+    #[tokio::test]
+    async fn a_machine_that_is_not_reached_is_met_at_a_relay() {
+        let (_host, _access, _port, entry, _notices) = serving_with_notices(ACP_KEEPALIVE).await;
+        let identity = AcpIdentity::generate().unwrap();
+        let fingerprint = identity.fingerprint().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(
+            async move { axum::serve(listener, crate::relay::relay_router(ACP_KEEPALIVE * 3)).await.unwrap() },
+        );
+        // An address nothing listens at: the listener that had it is gone.
+        let nowhere = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let url = format!("wss://127.0.0.1:{nowhere}/acp");
+        let met = |machine: &str| Some(Relayed { relay: relay.clone(), machine: machine.to_string() });
+        let trusting = pinned(&fingerprint).unwrap();
+
+        // Before it stands there, the relay knows no such machine.
+        assert!(
+            dial_ws(url.clone(), "word".into(), Some(trusting.clone()), met(&fingerprint), ACP_KEEPALIVE)()
+                .await
+                .is_err()
+        );
+
+        let standing = tokio::spawn(entry.clone().serve_relayed(relay.clone(), &identity).unwrap());
+        let client = runtime();
+        let dial = dial_ws(url.clone(), "word".into(), Some(trusting.clone()), met(&fingerprint), ACP_KEEPALIVE);
+        // It is there once the relay has it, which is after the first connection that finds it.
+        while dial().await.is_err() {
+            tokio::task::yield_now().await;
+        }
+        let answer = drive(&client, dial).await;
+        assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
+
+        // The token is asked for through the relay as it is directly, and so is the certificate.
+        assert!(
+            dial_ws(url.clone(), "guess".into(), Some(trusting), met(&fingerprint), ACP_KEEPALIVE)().await.is_err()
+        );
+        let other = AcpIdentity::generate().unwrap().fingerprint().unwrap();
+        assert!(
+            dial_ws(url.clone(), "word".into(), Some(pinned(&other).unwrap()), met(&fingerprint), ACP_KEEPALIVE)()
+                .await
+                .is_err()
+        );
+        assert!(
+            dial_ws(url, "word".into(), Some(pinned(&other).unwrap()), met(&other), ACP_KEEPALIVE)().await.is_err()
+        );
+        standing.abort();
     }
 
     // A connection whose other side has gone silent is given up; one that answers is kept.

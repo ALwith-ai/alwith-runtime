@@ -26,6 +26,7 @@
 //!   agents to no owner.
 
 pub mod acp;
+pub mod relay;
 
 use std::future::IntoFuture;
 use std::sync::{Arc, Mutex};

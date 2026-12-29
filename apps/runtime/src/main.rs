@@ -133,6 +133,8 @@ struct ServeParams {
     /// Where a session opens when the other machine names no directory.
     directory: Option<std::path::PathBuf>,
     identity: Option<AcpIdentity>,
+    /// A relay the machines that do not reach the address meet this one at.
+    relay: Option<String>,
 }
 
 /// What `acpServe` set up, for `acpStop` to take back.
@@ -141,6 +143,8 @@ struct Serving {
     fingerprint: String,
     entry: AcpEntry,
     stop: oneshot::Sender<()>,
+    /// What stands at the relay, when there is one.
+    relayed: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// The host's own methods on top of the modules': ACP for other machines, turned on and off while running.
@@ -182,7 +186,11 @@ impl HostExtension {
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(entry.clone().serve_tls(listener, &identity, async { drop(stopped.await) })?);
         log::info!("serving ACP to other machines at wss://{address}/acp");
-        *serving = Some(Serving { address, fingerprint: fingerprint.clone(), entry, stop });
+        let relayed = match params.relay {
+            Some(relay) => Some(tokio::spawn(entry.clone().serve_relayed(relay, &identity)?)),
+            None => None,
+        };
+        *serving = Some(Serving { address, fingerprint: fingerprint.clone(), entry, stop, relayed });
         Ok(json!({ "address": address.to_string(), "fingerprint": fingerprint, "identity": identity }))
     }
 
@@ -190,6 +198,9 @@ impl HostExtension {
         let Some(serving) = self.serving.lock().await.take() else { return Ok(Value::Null) };
         // The listener may already be gone with its task; the links are what must end.
         let _ = serving.stop.send(());
+        if let Some(relayed) = serving.relayed {
+            relayed.abort();
+        }
         serving.entry.end_links();
         if self.runtime.agent_owner(SHARED_AGENT).is_some() {
             self.runtime.stop(SHARED_AGENT)?;

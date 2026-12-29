@@ -101,11 +101,39 @@ A phone starts no processes, so there the Runtime is a library the app links: `c
 
 On Android the same three are the functions of `ai.alwith.runtime.Runtime`: `start(storage, receiver)`, `send(runtime, line)` and `engine(runtime, name, library, start, send)`, where an engine is named by the library the app loaded it from and the names of its two functions there.
 
-`start` with `"launch": {"engine": "<name>"}` holds that engine, and with `"launch": {"remote": {"url", "token", "fingerprint"}}` an agent on another machine. After that the two are asked, recorded and listed alike.
+`start` with `"launch": {"engine": "<name>"}` holds that engine, and with `"launch": {"remote": {"url", "token", "fingerprint", "relay"}}` an agent on another machine. After that the two are asked, recorded and listed alike.
 
 ```sh
 IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release -p alwith-runtime-embed --target aarch64-apple-ios
 cargo build --release -p alwith-runtime-embed --target aarch64-linux-android   # with the NDK's clang as CC and linker
+```
+
+## Other machines
+
+A Runtime serves its agent to other machines, and holds the agents other machines serve: a phone holds a desktop's, a desktop a sandbox's. The two speak ACP over a link that outlives the connections it runs over, so nothing is lost or asked twice when a connection breaks.
+
+`acpServe {address, token, launch, roots?, directory?, identity?, relay?}` serves the agent of `launch` at `wss://address/acp` and answers `{address, fingerprint, identity}`. The machine presents a certificate of its own, which the other side trusts by that fingerprint; `identity` given back the next time keeps both. A session the other machine opens without a directory opens in `directory`. `acpStop` takes it back, and `acpStatus` says who is connected.
+
+The other side is told one line, `wss://address/acp#token=…&fingerprint=…`, and holds the agent with `start` and `"launch": {"remote": {"url", "token", "fingerprint"}}`.
+
+### A relay
+
+Two machines that do not reach each other, a phone away from the desktop's network, meet at a relay. The serving machine names it in `acpServe` and stands there under its fingerprint; the other names it in `remote`, tries the address first each time it connects, and meets the machine at the relay when the address is not reached. What passes through is the TLS the two would have spoken directly, with the same certificate and the same token inside, so the relay reads nothing and lets nobody in. `apps/relay` is the relay as a program:
+
+```sh
+RELAY_ADDRESS=0.0.0.0:8788 cargo run -p alwith-relay
+```
+
+It speaks plain WebSocket, for a gateway in front of it to give it a certificate. It does not ask a machine to prove the fingerprint it stands under: one that stands under another's cannot answer for it, and only keeps that machine from being met there.
+
+### A sandbox
+
+A sandbox is a machine with no app: the Runtime program, the agent's adapter and the agent, and whatever starts them. `examples/sandbox.ts` is that last part. It starts the Runtime, has it serve, and writes the line to pair with:
+
+```sh
+SANDBOX_RUNTIME=target/release/alwith-runtime SANDBOX_HOME=/sandbox \
+SANDBOX_ENGINE='{"command": "bun", "args": ["codex-acp-v2.mjs"], "env": {"CODEX_PATH": "codex"}}' \
+bun examples/sandbox.ts
 ```
 
 ## Protocol
