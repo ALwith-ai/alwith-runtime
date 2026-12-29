@@ -839,7 +839,11 @@ mod tests {
         ) -> Result<(Command, AgentMetadata), String> {
             let engine = params.get("engine").and_then(Value::as_str).ok_or("engine is required")?.to_string();
             Ok((
-                Command::new("cat"),
+                {
+                    let mut command = Command::new(alwith_runtime_fixture::agent());
+                    command.arg("cat");
+                    command
+                },
                 AgentMetadata {
                     owner_id: owner_id.into(),
                     engine,
@@ -1004,7 +1008,6 @@ mod tests {
         assert!(malformed.error.is_some());
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn sub_owners_are_isolated_but_the_connection_root_can_write() {
         let (url, _task) = start().await;
@@ -1035,7 +1038,6 @@ mod tests {
         assert!(stopped.error.is_none(), "{:?}", stopped.error);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn started_agents_journal_their_frames_for_late_joiners() {
         let (url, _task) = start().await;

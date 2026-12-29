@@ -434,7 +434,7 @@ pub fn dial_ws(url: String, token: String, tls: Option<Arc<rustls::ClientConfig>
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use alwith_runtime_core::{
         ATTENTION_SESSION_METHOD, AgentMetadata, AttentionStore, Journal, LINK_ABANDONED_AFTER, LINK_OUTBOX_BYTES,
@@ -497,24 +497,8 @@ mod tests {
 
     async fn serving_with_notices(keepalive: Duration) -> (Arc<Runtime>, Arc<OneWord>, u16, AcpEntry, Notices) {
         let host = runtime();
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-opened=0
-for line in sys.stdin:
-    frame=json.loads(line)
-    if frame.get('method')=='session/new':
-        opened+=1
-        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}}),flush=True)
-    elif frame.get('method')=='_test/ask':
-        session=frame['params']['sessionId']
-        print(json.dumps({'jsonrpc':'2.0','id':'ask-'+session,'method':'session/request_permission','params':{'sessionId':session}}),flush=True)
-    elif 'id' in frame and 'method' in frame:
-        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'heard':frame['params']}}),flush=True)
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("link");
         host.start("agent".into(), metadata("window"), &mut command).await.unwrap();
         let (notices, noticed) = tokio::sync::mpsc::unbounded_channel();
         let access = Arc::new(OneWord { asked: Mutex::new(Vec::new()), notices });

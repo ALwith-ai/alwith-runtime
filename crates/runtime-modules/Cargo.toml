@@ -16,5 +16,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
+alwith-runtime-fixture = { path = "../runtime-fixture" }
 alwith-runtime-stdio = { path = "../runtime-stdio" }
 tempfile = "3"

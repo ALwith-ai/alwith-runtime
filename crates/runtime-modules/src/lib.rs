@@ -739,40 +739,17 @@ mod tests {
         }
     }
 
-    /// A module written in python: answers echo / fail, sends one event at startup and one ping to Runtime.
-    const MODULE_SCRIPT: &str = r#"#!/usr/bin/env python3
-import json, sys
-print(json.dumps({"type": "hello", "pid": 1}), flush=True)
-print(json.dumps({"id": 1, "method": "ping"}), flush=True)
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    value = json.loads(line)
-    if "method" in value:
-        if value["method"] == "echo":
-            print(json.dumps({"id": value["id"], "result": value.get("params")}), flush=True)
-        else:
-            print(json.dumps({"id": value["id"], "error": {"code": -32601, "message": "unknown " + value["method"]}}), flush=True)
-    elif "id" in value:
-        print(json.dumps({"type": "runtime-answered", "result": value.get("result")}), flush=True)
-    elif "type" in value:
-        print(json.dumps({"type": "saw-runtime-event", "event": value["type"]}), flush=True)
-"#;
+    const ENTRY: &str = if cfg!(windows) { "entry.exe" } else { "entry" };
 
+    /// A module directory whose entry is the fixture module: it answers echo / fail, sends one event at startup
+    /// and one ping to Runtime.
     fn write_module(root: &Path, name: &str) {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let entry = dir.join("entry.py");
-        std::fs::write(&entry, MODULE_SCRIPT).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::copy(alwith_runtime_fixture::module(), dir.join(ENTRY)).unwrap();
         std::fs::write(
             dir.join(MANIFEST_FILE),
-            serde_json::json!({ "name": name, "version": "0.0.1", "entry": { "default": "entry.py" }, "persistent": true, "capabilities": ["network"] }).to_string(),
+            serde_json::json!({ "name": name, "version": "0.0.1", "entry": { "default": ENTRY }, "persistent": true, "capabilities": ["network"] }).to_string(),
         )
         .unwrap();
     }
@@ -825,7 +802,6 @@ for line in sys.stdin:
         assert_eq!(names, vec!["a-mod", "b-mod"]);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_module_request_can_wait_for_a_callback_to_the_same_module() {
         let root = tempfile::tempdir().unwrap();
@@ -860,7 +836,6 @@ for line in sys.stdin:
         ModuleExtension(Arc::clone(&host)).shutdown().await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn module_eof_cancels_its_pending_dispatch_tasks() {
         struct Dropped(Arc<Notify>);
@@ -899,12 +874,8 @@ for line in sys.stdin:
         assert!(!host.list()[0].alive);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn modules_answer_app_requests_and_can_call_the_runtime() {
-        if !Path::new("/usr/bin/env").exists() {
-            return;
-        }
         let root = tempfile::tempdir().unwrap();
         write_module(root.path(), "echo");
         let journal = tempfile::tempdir().unwrap().keep();

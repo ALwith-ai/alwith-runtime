@@ -12,7 +12,11 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: alwith-runtime

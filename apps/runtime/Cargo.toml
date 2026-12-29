@@ -27,4 +27,5 @@ tokio = { version = "1", features = ["full"] }
 libc = "0.2"
 
 [dev-dependencies]
+alwith-runtime-fixture = { path = "../../crates/runtime-fixture" }
 tempfile = "3"

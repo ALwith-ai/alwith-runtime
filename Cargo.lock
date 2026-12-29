@@ -16,6 +16,7 @@ name = "alwith-runtime"
 version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
+ "alwith-runtime-fixture",
  "alwith-runtime-modules",
  "alwith-runtime-stdio",
  "alwith-runtime-ws",
@@ -34,6 +35,7 @@ dependencies = [
 name = "alwith-runtime-core"
 version = "0.6.3"
 dependencies = [
+ "alwith-runtime-fixture",
  "alwith-runtime-protocol",
  "bytes",
  "command-group",
@@ -51,10 +53,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "alwith-runtime-fixture"
+version = "0.6.3"
+dependencies = [
+ "escargot",
+ "serde_json",
+]
+
+[[package]]
 name = "alwith-runtime-modules"
 version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
+ "alwith-runtime-fixture",
  "alwith-runtime-stdio",
  "alwith-runtime-ws",
  "async-trait",
@@ -80,6 +91,7 @@ name = "alwith-runtime-stdio"
 version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
+ "alwith-runtime-fixture",
  "alwith-runtime-ws",
  "async-trait",
  "serde",
@@ -93,6 +105,7 @@ name = "alwith-runtime-ws"
 version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
+ "alwith-runtime-fixture",
  "alwith-runtime-stdio",
  "async-trait",
  "axum",
@@ -656,6 +669,17 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "escargot"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11c3aea32bc97b500c9ca6a72b768a26e558264303d101d3409cf6d57a9ed0cf"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

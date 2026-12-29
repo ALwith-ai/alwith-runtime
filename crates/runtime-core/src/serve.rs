@@ -397,7 +397,7 @@ impl Runtime {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -431,41 +431,8 @@ mod tests {
     /// ends the turn with the answer it got.
     async fn host() -> Arc<Runtime> {
         let host = runtime();
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-def out(frame): print(json.dumps(frame),flush=True)
-opened=0
-lists=0
-cwds=[]
-turns={}
-for line in sys.stdin:
-    frame=json.loads(line)
-    method=frame.get('method')
-    if method=='initialize':
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{'protocolVersion':2,'capabilities':{}}})
-    elif method=='session/new':
-        opened+=1
-        cwds.append(frame['params'].get('cwd','/'))
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}})
-    elif method=='session/resume':
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{'listed':lists}})
-    elif method=='session/list':
-        lists+=1
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessions':[{'sessionId':'s%d'%(n+1),'cwd':cwds[n]} for n in range(opened)]}})
-    elif method=='session/prompt':
-        session=frame['params']['sessionId']
-        turns['ask-'+session]=frame['id']
-        out({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'working'}}}})
-        out({'jsonrpc':'2.0','id':'ask-'+session,'method':'session/request_permission','params':{'sessionId':session}})
-    elif method is None and frame.get('id') in turns:
-        session=frame['id'][4:]
-        out({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'done'}}}})
-        out({'jsonrpc':'2.0','id':turns.pop(frame['id']),'result':{'stopReason':'end_turn','answer':frame.get('result')}})
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("host");
         host.start("agent".into(), metadata("window"), &mut command).await.expect("start the host's agent");
         host
     }

@@ -27,5 +27,6 @@ tokio-util = { version = "0.7", features = ["codec"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+alwith-runtime-fixture = { path = "../runtime-fixture" }
 alwith-runtime-stdio = { path = "../runtime-stdio" }
 tempfile = "3"

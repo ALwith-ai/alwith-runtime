@@ -185,7 +185,11 @@ mod tests {
             &self, _agent_id: &str, owner_id: &str, _params: Value,
         ) -> Result<(Command, AgentMetadata), String> {
             Ok((
-                Command::new("cat"),
+                {
+                    let mut command = Command::new(alwith_runtime_fixture::agent());
+                    command.arg("cat");
+                    command
+                },
                 AgentMetadata {
                     owner_id: owner_id.into(),
                     engine: "cat".into(),
@@ -275,12 +279,9 @@ mod tests {
     #[tokio::test]
     async fn stdin_eof_ends_the_connection_and_kills_agents() {
         let (mut writer, mut reader, task) = connect();
-        #[cfg(unix)]
-        {
-            let started =
-                call(&mut writer, &mut reader, 1, "start", serde_json::json!({ "agentId": "cat", "launch": {} })).await;
-            assert!(started.error.is_none(), "{:?}", started.error);
-        }
+        let started =
+            call(&mut writer, &mut reader, 1, "start", serde_json::json!({ "agentId": "cat", "launch": {} })).await;
+        assert!(started.error.is_none(), "{:?}", started.error);
         drop(writer);
         tokio::time::timeout(std::time::Duration::from_secs(5), task).await.expect("serve returns on EOF").unwrap();
     }
@@ -325,7 +326,6 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn agent_frames_arrive_as_events_on_the_same_stream() {
         let (mut writer, mut reader, _task) = connect();

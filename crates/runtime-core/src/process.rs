@@ -76,53 +76,6 @@ impl Drop for AgentProcess {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::AgentProcess;
-    use std::process::Stdio;
-    use std::time::Duration;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-
-    #[tokio::test]
-    async fn stopping_an_already_reaped_group_is_a_noop() {
-        let mut command = tokio::process::Command::new("sh");
-        command.arg("-c").arg("exit 0");
-        let mut child = AgentProcess::spawn(&mut command).unwrap();
-        child.stop_and_wait().await.unwrap();
-        child.start_kill().unwrap();
-        child.start_kill().unwrap();
-    }
-
-    #[tokio::test]
-    async fn stopping_or_dropping_agent_closes_descendant_pipes() {
-        for drop_process in [false, true] {
-            let mut command = tokio::process::Command::new("sh");
-            command
-                .arg("-c")
-                .arg("(printf 'ready\\n'; exec sleep 60) & wait")
-                .stdout(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = AgentProcess::spawn(&mut command).unwrap();
-            let mut stdout = BufReader::new(child.inner().stdout.take().unwrap());
-            let mut ready = String::new();
-            tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready)).await.unwrap().unwrap();
-            assert_eq!(ready, "ready\n");
-            if drop_process {
-                drop(child);
-            } else {
-                child.start_kill().unwrap();
-                child.start_kill().unwrap();
-                tokio::time::timeout(Duration::from_secs(5), child.stop_and_wait()).await.unwrap().unwrap();
-            }
-            let mut remainder = String::new();
-            // This hangs if the main process terminates while descendants stay alive; main-process
-            // exit alone must not count as passing evidence.
-            tokio::time::timeout(Duration::from_secs(5), stdout.read_to_string(&mut remainder)).await.unwrap().unwrap();
-            assert!(remainder.is_empty());
-        }
-    }
-}
-
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -148,5 +101,48 @@ impl HideConsoleExt for tokio::process::Command {
             self.creation_flags(CREATE_NO_WINDOW);
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentProcess;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    #[tokio::test]
+    async fn stopping_an_already_reaped_group_is_a_noop() {
+        let mut command = tokio::process::Command::new(alwith_runtime_fixture::agent());
+        command.arg("leave");
+        let mut child = AgentProcess::spawn(&mut command).unwrap();
+        child.stop_and_wait().await.unwrap();
+        child.start_kill().unwrap();
+        child.start_kill().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_or_dropping_agent_closes_descendant_pipes() {
+        for drop_process in [false, true] {
+            let mut command = tokio::process::Command::new(alwith_runtime_fixture::agent());
+            command.arg("descendant").stdout(Stdio::piped()).kill_on_drop(true);
+            let mut child = AgentProcess::spawn(&mut command).unwrap();
+            let mut stdout = BufReader::new(child.inner().stdout.take().unwrap());
+            let mut ready = String::new();
+            tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready)).await.unwrap().unwrap();
+            assert_eq!(ready, "ready\n");
+            if drop_process {
+                drop(child);
+            } else {
+                child.start_kill().unwrap();
+                child.start_kill().unwrap();
+                tokio::time::timeout(Duration::from_secs(5), child.stop_and_wait()).await.unwrap().unwrap();
+            }
+            let mut remainder = String::new();
+            // This hangs if the main process terminates while descendants stay alive; main-process
+            // exit alone must not count as passing evidence.
+            tokio::time::timeout(Duration::from_secs(5), stdout.read_to_string(&mut remainder)).await.unwrap().unwrap();
+            assert!(remainder.is_empty());
+        }
     }
 }

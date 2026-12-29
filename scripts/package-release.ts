@@ -66,9 +66,9 @@ const known: Record<string, string> = {
   "https://github.com/specta-rs/specta": "LICENSE"
 }
 // `cargo metadata` lists every package the lockfile resolves, optional dependencies that no feature turns on
-// included. `cargo tree` walks what is built into the binary.
+// included, and the test fixtures' too. `cargo tree` walks what is built into the binary.
 const built =
-  await $`cargo tree --workspace --locked --target ${target} --edges normal,build --prefix none --format ${"{p}"}`
+  await $`cargo tree --package alwith-runtime --locked --target ${target} --edges normal,build --prefix none --format ${"{p}"}`
     .cwd(root)
     .text()
 const linked = new Set(built.split("\n").map((line) => line.split(" ").slice(0, 2).join(" ")))

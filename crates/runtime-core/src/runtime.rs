@@ -1769,7 +1769,7 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock before UNIX epoch").as_millis() as i64
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
@@ -1788,25 +1788,8 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_agent_message_fails_only_its_request() {
         let runtime = Arc::new(test_runtime());
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-big='x'*(33*1024*1024)
-for line in sys.stdin:
-    frame=json.loads(line)
-    rid=frame.get('id')
-    if frame.get('method')=='test/big':
-        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'data':big}})+'\n'); sys.stdout.flush()
-    elif frame.get('method')=='test/ask':
-        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':'agent-1','method':'test/question','params':{'data':big}})+'\n'); sys.stdout.flush()
-        answer=json.loads(sys.stdin.readline())
-        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':answer}),flush=True)
-    elif frame.get('method')=='test/small':
-        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':'ok'}),flush=True)
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("big");
         let mut meta = metadata("codex");
         meta.owner_id = "window:1".into();
         runtime.start("agent".into(), meta, &mut command).await.unwrap();
@@ -1835,17 +1818,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn request_ids_reach_the_agent_as_the_client_chose_them() {
         let runtime = Arc::new(test_runtime());
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-for line in sys.stdin:
-    frame=json.loads(line)
-    if 'id' in frame and 'method' in frame:
-        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'id':frame['id']}}),flush=True)
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("echo-id");
         let mut meta = metadata("codex");
         meta.owner_id = "window:1".into();
         runtime.start("agent".into(), meta, &mut command).await.unwrap();
@@ -1868,21 +1842,8 @@ for line in sys.stdin:
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
         runtime.add_sink(&sink);
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-for line in sys.stdin:
-    frame=json.loads(line)
-    if frame.get('method')=='$/cancel_request':
-        rid=frame['params']['requestId']
-        print(json.dumps({'jsonrpc':'2.0','method':'test/cancelled','params':{'requestId':rid}}),flush=True)
-        print(json.dumps({'jsonrpc':'2.0','id':rid,'error':{'code':-32800,'message':'Request cancelled'}}),flush=True)
-    elif frame.get('method')=='test/finish':
-        print(json.dumps({'jsonrpc':'2.0','method':'test/finished','params':{}}),flush=True)
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("cancel");
         let mut meta = metadata("codex");
         meta.owner_id = "window:1".into();
         runtime.start("agent".into(), meta, &mut command).await.unwrap();
@@ -1958,6 +1919,13 @@ for line in sys.stdin:
 
         runtime.stop("agent").unwrap();
         assert!(prompt.await.unwrap().is_err());
+    }
+
+    /// An agent that says back every line it is told.
+    fn cat() -> Command {
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("cat");
+        command
     }
 
     fn test_runtime() -> Runtime {
@@ -2123,7 +2091,7 @@ for line in sys.stdin:
     // cat blocks on the held piped stdin, so the process lives until the runtime drops (kill_on_drop)
     async fn dsh_runtime() -> Arc<Runtime> {
         let runtime = Arc::new(test_runtime());
-        runtime.start("agent".into(), metadata("dsh"), &mut Command::new("cat")).await.unwrap();
+        runtime.start("agent".into(), metadata("dsh"), &mut cat()).await.unwrap();
         runtime
     }
 
@@ -2133,18 +2101,8 @@ for line in sys.stdin:
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
         runtime.add_sink(&sink);
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-for line in sys.stdin:
-    frame=json.loads(line)
-    assert frame['params']['_meta']['codex']['bearerToken']=='private-provider-token'
-    print('upstream rejected private-provider-token',file=sys.stderr,flush=True)
-    print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'received':True,'echo':'private-provider-token'}}),flush=True)
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("credentials");
         runtime.start("agent".into(), metadata("codex"), &mut command).await.unwrap();
         let result = runtime
             .acp_request(
@@ -2209,8 +2167,8 @@ for line in sys.stdin:
     async fn resume_reserves_the_record_for_every_engine_until_the_engine_answers() {
         for engine in ["alwith", "dsh"] {
             let runtime = Arc::new(test_runtime());
-            runtime.start("agent".into(), metadata(engine), &mut Command::new("cat")).await.unwrap();
-            runtime.start("other".into(), metadata(engine), &mut Command::new("cat")).await.unwrap();
+            runtime.start("agent".into(), metadata(engine), &mut cat()).await.unwrap();
+            runtime.start("other".into(), metadata(engine), &mut cat()).await.unwrap();
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
             runtime.add_sink(&sink);
@@ -2330,7 +2288,7 @@ for line in sys.stdin:
                 break;
             }
         }
-        runtime.start("agent".into(), metadata, &mut Command::new("cat")).await.unwrap();
+        runtime.start("agent".into(), metadata, &mut cat()).await.unwrap();
         // The new process has not handshaken yet: this goes to the engine instead of being answered from cache.
         runtime.send("agent", r#"{"id":30,"method":"initialize","params":{}}"#.into()).await.unwrap();
         loop {
@@ -2383,7 +2341,7 @@ for line in sys.stdin:
     async fn starting_a_live_agent_again_is_refused_until_it_exits() {
         let runtime = dsh_runtime().await;
         let metadata = runtime.agents.lock().unwrap()["agent"].metadata.clone();
-        let error = runtime.start("agent".into(), metadata.clone(), &mut Command::new("cat")).await.unwrap_err();
+        let error = runtime.start("agent".into(), metadata.clone(), &mut cat()).await.unwrap_err();
         assert!(error.contains("still running"), "{error}");
 
         let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -2397,7 +2355,7 @@ for line in sys.stdin:
             }
         }
         // Receiving Exit means "it is really gone": from now on starting the same name always succeeds.
-        runtime.start("agent".into(), metadata, &mut Command::new("cat")).await.unwrap();
+        runtime.start("agent".into(), metadata, &mut cat()).await.unwrap();
         runtime.stop("agent").unwrap();
     }
 
@@ -2470,8 +2428,8 @@ for line in sys.stdin:
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
         runtime.add_sink(&sink);
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "printf '%s\\n' first second"]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.args(["lines", "first", "second"]);
 
         runtime.start("agent-1".to_string(), metadata("alwith"), &mut command).await.expect("start test agent");
 
@@ -2504,23 +2462,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn provider_switch_updates_attach_only_after_success() {
         let runtime = Arc::new(test_runtime());
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-for line in sys.stdin:
-    frame=json.loads(line)
-    if frame['method']=='session/resume':
-        reply={'result':{'sessionId':frame['params']['sessionId']}}
-    elif frame['params']['_meta']['alwith']['providerId']=='rejected':
-        reply={'error':{'code':-32000,'message':'provider rejected'}}
-    else:
-        assert frame['params']['providerId']=='main'
-        reply={'result':{}}
-    print(json.dumps({'jsonrpc':'2.0','id':frame['id'],**reply}),flush=True)
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("provider");
         let mut initial = metadata("alwith");
         initial.provider = "claude-plan".into();
         runtime.start("agent".into(), initial, &mut command).await.unwrap();
@@ -2653,28 +2596,8 @@ for line in sys.stdin:
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let sink: Arc<dyn RuntimeEventSink> = Arc::new(ChannelSink { sender });
         runtime.add_sink(&sink);
-        let mut command = Command::new("python3");
-        command.args([
-            "-c",
-            r#"
-import json,sys
-def out(frame): print(json.dumps(frame),flush=True)
-opened=0
-turns={}
-for line in sys.stdin:
-    frame=json.loads(line)
-    method=frame.get('method')
-    if method=='session/new':
-        opened+=1
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}})
-    elif method=='session/prompt':
-        session=frame['params']['sessionId']
-        turns['ask-'+session]=frame['id']
-        out({'jsonrpc':'2.0','id':'ask-'+session,'method':'session/request_permission','params':{'sessionId':session}})
-    elif method is None and frame.get('id') in turns:
-        out({'jsonrpc':'2.0','id':turns.pop(frame['id']),'result':{'answer':frame.get('result')}})
-"#,
-        ]);
+        let mut command = Command::new(alwith_runtime_fixture::agent());
+        command.arg("sessions");
         runtime.start("agent".into(), metadata("codex"), &mut command).await.unwrap();
         let owner_of = |runtime: &Runtime, session_id: &str| {
             runtime.run_states().into_iter().find(|state| state.session_id == session_id).expect("session").owner_id
@@ -2906,7 +2829,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn attach_returns_initial_provider_before_any_switch() {
         let runtime = Arc::new(test_runtime());
-        let mut command = Command::new("cat");
+        let mut command = cat();
         runtime
             .start(
                 "agent-1".to_string(),

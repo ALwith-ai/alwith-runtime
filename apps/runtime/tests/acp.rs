@@ -1,7 +1,5 @@
 //! The program itself, as another machine meets it: started with `--acp`, speaking its own protocol on stdio at
 //! the same time, and held from a second program through a `launch` that names it.
-//! The agent in these tests is a script of the system's Python, as in the unit tests: Unix only.
-#![cfg(unix)]
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -9,27 +7,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-
-const AGENT: &str = r#"
-import json,sys
-opened=0
-for line in sys.stdin:
-    frame=json.loads(line)
-    if frame.get('method')=='session/new':
-        opened+=1
-        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}}),flush=True)
-    elif 'id' in frame and 'method' in frame:
-        print(json.dumps({'jsonrpc':'2.0','id':frame['id'],'result':{'heard':frame['params']}}),flush=True)
-"#;
-
-fn python() -> String {
-    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|directory| directory.join("python3"))
-        .find(|candidate| candidate.is_file())
-        .expect("python3 on PATH")
-        .to_string_lossy()
-        .into_owned()
-}
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -46,7 +23,7 @@ impl Program {
     /// One Runtime on stdio, with its own storage. `extra` adds arguments and environment.
     async fn start(arguments: &[String], environment: &[(&str, String)]) -> Self {
         let storage = tempfile::tempdir().unwrap().keep();
-        let engines = json!({ "fake": { "command": python(), "args": ["-c", AGENT] } });
+        let engines = json!({ "fake": { "command": alwith_runtime_fixture::agent(), "args": ["link"] } });
         let mut command = Command::new(env!("CARGO_BIN_EXE_alwith-runtime"));
         command
             .args(arguments)

@@ -1,0 +1,11 @@
+[package]
+name = "alwith-runtime-fixture"
+description = "The agents and the module the tests talk to: small programs that run wherever the Runtime does"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+escargot = "0.5"
+serde_json = { version = "1", features = ["preserve_order"] }
