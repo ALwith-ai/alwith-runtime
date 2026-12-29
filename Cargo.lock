@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-relay"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-ws",
  "axum",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-fixture",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-fixture",
  "alwith-runtime-protocol",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-embed"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-fixture",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-fixture"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "escargot",
  "serde_json",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-modules"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-fixture",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-protocol"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-stdio"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-fixture",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-ws"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-fixture",
