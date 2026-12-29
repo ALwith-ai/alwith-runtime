@@ -267,6 +267,7 @@ pub fn dial_link(dial: LinkDial, retry: Duration, outbox_limit: usize) -> (Agent
             stop.send_replace(true);
             Ok(())
         }),
+        connected: Some(is_connected.clone()),
     };
     (stream, is_connected)
 }

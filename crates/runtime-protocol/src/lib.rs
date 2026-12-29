@@ -246,6 +246,13 @@ pub enum RuntimeEvent {
     Exit {
         agent_id: String,
     },
+    /// The connection to an agent on another machine came or went. The agent and its sessions are
+    /// untouched either way: what is sent meanwhile waits and goes out when the connection is back.
+    /// An agent of this machine never sends this.
+    AgentLink {
+        agent_id: String,
+        connected: bool,
+    },
     RunStates {
         sessions: Vec<SessionRunState>,
     },

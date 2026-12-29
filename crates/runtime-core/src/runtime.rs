@@ -147,6 +147,8 @@ pub struct AgentSnapshot {
     pub provider: String,
     pub model: String,
     pub connection: String,
+    /// For an agent on another machine, whether the connection to it is there right now.
+    pub connected: Option<bool>,
 }
 
 pub trait RuntimeEventSink: Send + Sync {
@@ -312,7 +314,13 @@ impl Runtime {
         if persisted.is_empty() {
             return;
         }
-        self.registry.lock().expect("runtime registry lock poisoned").restore_run_states(persisted, now_ms());
+        let elsewhere =
+            self.attention.read_elsewhere().unwrap_or_else(|error| panic!("Runtime attention store {store}: {error}"));
+        self.registry.lock().expect("runtime registry lock poisoned").restore_run_states(
+            persisted,
+            &elsewhere,
+            now_ms(),
+        );
         self.publish_run_states();
     }
 
@@ -467,8 +475,21 @@ impl Runtime {
         let lane = self.lane(&agent_id);
         let _operation = lane.lock().await;
         self.begin_agent(&agent_id, &metadata)?;
-        let AgentStream { input, output, stop } = stream;
-        self.hold_agent(&agent_id, metadata, PrivateValues::default(), input, AgentLink::stream(stop), None)?;
+        let AgentStream { input, output, stop, connected } = stream;
+        let link = AgentLink::stream(stop, connected.clone());
+        self.hold_agent(&agent_id, metadata, PrivateValues::default(), input, link, None)?;
+        if let Some(mut connected) = connected {
+            let runtime = Arc::downgrade(self);
+            let agent_id = agent_id.clone();
+            tokio::spawn(async move {
+                // Ends with the link: its sender goes when the agent is let go.
+                while connected.changed().await.is_ok() {
+                    let Some(runtime) = runtime.upgrade() else { return };
+                    let connected = *connected.borrow_and_update();
+                    runtime.publish(RuntimeEvent::AgentLink { agent_id: agent_id.clone(), connected });
+                }
+            });
+        }
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
             runtime.pump_stdout(agent_id, output).await;
@@ -794,6 +815,7 @@ impl Runtime {
                 provider: handle.metadata.provider.clone(),
                 model: handle.metadata.model.clone(),
                 connection: handle.metadata.connection.clone(),
+                connected: handle.link.connected(),
             })
             .collect()
     }
@@ -1623,8 +1645,19 @@ impl Runtime {
     /// session itself lives in the engine's record, this is the attention over it.
     fn publish_run_states(&self) {
         let _commit = self.attention_commit.lock().expect("runtime attention commit lock poisoned");
-        let sessions = self.registry.lock().expect("runtime registry lock poisoned").commit_run_states();
-        if let Err(error) = self.attention.write_run_states(&sessions) {
+        let far_agents: Vec<String> = {
+            let agents = self.agents.lock().expect("runtime agents lock poisoned");
+            agents
+                .iter()
+                .filter(|(_, handle)| handle.link.connected().is_some())
+                .map(|(agent_id, _)| agent_id.clone())
+                .collect()
+        };
+        let (sessions, elsewhere) = {
+            let mut registry = self.registry.lock().expect("runtime registry lock poisoned");
+            (registry.commit_run_states(), registry.sessions_of(&far_agents))
+        };
+        if let Err(error) = self.attention.write_run_states(&sessions, &elsewhere) {
             log::error!("persist run states: {error}");
         }
         self.publish(RuntimeEvent::RunStates { sessions });
@@ -1958,10 +1991,15 @@ for line in sys.stdin:
         };
         let previous = AttentionStore::open(&root).unwrap();
         previous
-            .write_run_states(&[
-                session("cut", crate::RunState::Running, 3),
-                session("finished", crate::RunState::Done, 5),
-            ])
+            .write_run_states(
+                &[
+                    session("cut", crate::RunState::Running, 3),
+                    session("finished", crate::RunState::Done, 5),
+                    // Its agent is on another machine: the turn went on, only nobody here was watching.
+                    session("watched from here", crate::RunState::Running, 7),
+                ],
+                &["watched from here".to_string()],
+            )
             .unwrap();
         previous
             .write_leases(&[ProcessLease { agent_id: "ghost".into(), process_id: u32::MAX - 2, started_at: 1 }])
@@ -1978,6 +2016,8 @@ for line in sys.stdin:
         assert_eq!(states[0].version, 4, "the interruption is a change, so the version moved once");
         assert_eq!(states[1].state, crate::RunState::Done);
         assert_eq!(states[1].version, 5, "same state, same version: losing the owner is not an attention change");
+        assert_eq!(states[2].state, crate::RunState::RequiresAction);
+        assert_eq!(states[2].interruption.as_deref(), Some(crate::RUNTIME_RESTARTED_AGENT_ELSEWHERE));
         assert!(AttentionStore::open(&root).unwrap().read_leases().unwrap().is_empty());
         assert_eq!(
             states_sorted(AttentionStore::open(&root).unwrap().read_run_states().unwrap()),
@@ -2034,7 +2074,7 @@ for line in sys.stdin:
                 interruption: None,
             })
             .collect();
-        runtime.registry.lock().unwrap().restore_run_states(states, 1);
+        runtime.registry.lock().unwrap().restore_run_states(states, &[], 1);
         let barrier = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for worker in 0..8 {
@@ -2383,6 +2423,7 @@ for line in sys.stdin:
                 stopped.lock().expect("agent output").take();
                 Ok(())
             }),
+            connected: None,
         };
 
         runtime.start_stream("agent-1".to_string(), metadata("embedded"), stream).await.expect("hold the agent");
@@ -2450,6 +2491,7 @@ for line in sys.stdin:
                 | RuntimeEvent::Outbound { .. }
                 | RuntimeEvent::Stderr { .. }
                 | RuntimeEvent::RunStates { .. }
+                | RuntimeEvent::AgentLink { .. }
                 | RuntimeEvent::AcpNotification { .. }
                 | RuntimeEvent::AcpAgentRequest { .. } => {}
             }

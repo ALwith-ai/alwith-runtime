@@ -113,6 +113,10 @@ async fn one_program_serves_acp_next_to_stdio_and_another_holds_its_agent() {
     near.call("start", json!({ "agentId": "far", "launch": launch })).await.unwrap();
     let agents = near.call("agents", Value::Null).await.unwrap();
     assert_eq!((&agents[0]["agentId"], &agents[0]["pid"]), (&json!("far"), &Value::Null));
+    // An agent on another machine says whether it can be reached right now; one of this machine has nothing to say.
+    while near.call("agents", Value::Null).await.unwrap()[0]["connected"] != json!(true) {
+        tokio::task::yield_now().await;
+    }
 
     // Outside what was granted there is no session; inside there is, on the far program's agent.
     let outside =
@@ -131,6 +135,7 @@ async fn one_program_serves_acp_next_to_stdio_and_another_holds_its_agent() {
 
     let theirs = far.call("agents", Value::Null).await.unwrap();
     assert_eq!((&theirs[0]["agentId"], &theirs[0]["provider"]), (&json!("acp"), &json!("theirs")));
+    assert_eq!(theirs[0]["connected"], Value::Null);
     let states = far.call("runStates", Value::Null).await.unwrap();
     assert_eq!((&states[0]["sessionId"], &states[0]["owner"]), (&json!("s1"), &json!("remote:1")));
 }

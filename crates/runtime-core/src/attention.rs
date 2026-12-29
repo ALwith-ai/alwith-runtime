@@ -18,6 +18,9 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 
 /// The reason put on a session the Runtime found `running` when it came back.
 pub const RUNTIME_RESTARTED: &str = "runtime restarted";
+/// The reason put on such a session when its agent is on another machine: the Runtime that watched the turn is
+/// gone, the turn is not. Opening the session again shows where it stands.
+pub const RUNTIME_RESTARTED_AGENT_ELSEWHERE: &str = "runtime restarted; the agent is on another machine";
 
 const FORMAT: u32 = 1;
 
@@ -25,6 +28,9 @@ const FORMAT: u32 = 1;
 #[serde(rename_all = "camelCase")]
 struct RunStatesFile {
     format: u32,
+    /// The sessions whose agent is on another machine, and so outlives this Runtime.
+    #[serde(default)]
+    elsewhere: Vec<String>,
     sessions: Vec<SessionRunState>,
 }
 
@@ -75,8 +81,14 @@ impl AttentionStore {
         self.root.join("agents.json")
     }
 
-    pub fn write_run_states(&self, sessions: &[SessionRunState]) -> Result<(), String> {
-        write_json(&self.run_states_path(), &RunStatesFile { format: FORMAT, sessions: sessions.to_vec() })
+    pub fn write_run_states(&self, sessions: &[SessionRunState], elsewhere: &[String]) -> Result<(), String> {
+        let file = RunStatesFile { format: FORMAT, elsewhere: elsewhere.to_vec(), sessions: sessions.to_vec() };
+        write_json(&self.run_states_path(), &file)
+    }
+
+    /// Which of those sessions had their agent on another machine.
+    pub fn read_elsewhere(&self) -> Result<Vec<String>, String> {
+        Ok(read_json::<RunStatesFile>(&self.run_states_path())?.map_or_else(Vec::new, |file| file.elsewhere))
     }
 
     /// The sessions the previous Runtime published last; empty when it never wrote any.
@@ -137,15 +149,17 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Str
     serde_json::from_slice(&bytes).map(Some).map_err(|error| format!("parse {}: {error}", path.display()))
 }
 
-/// The state a persisted session comes back in once the Runtime that held it is gone. The agent
-/// went with that Runtime, so a running turn was cut short: the session needs the user and says
+/// The state a persisted session comes back in once the Runtime that held it is gone. An agent of
+/// this machine went with that Runtime, so a running turn was cut short; one on another machine
+/// (`elsewhere`) went on without being watched. Either way the session needs the user and says
 /// why. Owner, tasks, ports and the execution lease all belonged to the dead process and are
 /// cleared; the state itself is otherwise kept as it was.
-pub fn recovered(mut state: SessionRunState, now_ms: i64) -> SessionRunState {
+pub fn recovered(mut state: SessionRunState, elsewhere: bool, now_ms: i64) -> SessionRunState {
     if state.state == RunState::Running {
         state.state = RunState::RequiresAction;
         state.since = now_ms;
-        state.interruption = Some(RUNTIME_RESTARTED.to_string());
+        let reason = if elsewhere { RUNTIME_RESTARTED_AGENT_ELSEWHERE } else { RUNTIME_RESTARTED };
+        state.interruption = Some(reason.to_string());
     }
     state.owner_id.clear();
     state.tasks.clear();
@@ -224,9 +238,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = AttentionStore::open(directory.path()).unwrap();
         assert!(store.read_run_states().unwrap().is_empty());
-        store.write_run_states(&[session(RunState::Done)]).unwrap();
+        store.write_run_states(&[session(RunState::Done)], &[]).unwrap();
         assert_eq!(store.read_run_states().unwrap(), vec![session(RunState::Done)]);
-        store.write_run_states(&[]).unwrap();
+        store.write_run_states(&[], &[]).unwrap();
         assert!(store.read_run_states().unwrap().is_empty());
         assert!(!directory.path().join("run-states.json.tmp").exists());
     }
@@ -246,7 +260,7 @@ mod tests {
                     for iteration in 0..32 {
                         let mut state = session(RunState::Done);
                         state.title = format!("{worker}:{iteration}").repeat(256);
-                        store.write_run_states(&[state]).unwrap();
+                        store.write_run_states(&[state], &[]).unwrap();
                         assert_eq!(store.read_run_states().unwrap().len(), 1);
                         store
                             .write_leases(&[ProcessLease {
@@ -268,7 +282,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = AttentionStore::open(directory.path()).unwrap();
         fs::create_dir(directory.path().join("run-states.json")).unwrap();
-        assert!(store.write_run_states(&[]).unwrap_err().contains("replace"));
+        assert!(store.write_run_states(&[], &[]).unwrap_err().contains("replace"));
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
@@ -283,7 +297,10 @@ mod tests {
 
     #[test]
     fn recovery_interrupts_only_what_was_running() {
-        let running = recovered(session(RunState::Running), 99);
+        let far = recovered(session(RunState::Running), true, 99);
+        assert_eq!(far.state, RunState::RequiresAction);
+        assert_eq!(far.interruption.as_deref(), Some(RUNTIME_RESTARTED_AGENT_ELSEWHERE));
+        let running = recovered(session(RunState::Running), false, 99);
         assert_eq!(running.state, RunState::RequiresAction);
         assert_eq!(running.interruption.as_deref(), Some(RUNTIME_RESTARTED));
         assert_eq!(running.since, 99);
@@ -293,7 +310,7 @@ mod tests {
         assert_eq!(running.execution_id, None);
         assert_eq!(running.version, 7, "the version moves when the registry publishes, not here");
         for state in [RunState::RequiresAction, RunState::Done, RunState::Idle] {
-            let kept = recovered(session(state), 99);
+            let kept = recovered(session(state), true, 99);
             assert_eq!(kept.state, state);
             assert_eq!(kept.interruption, None);
             assert_eq!(kept.since, 10);

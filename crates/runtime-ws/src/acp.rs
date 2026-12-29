@@ -403,6 +403,48 @@ for line in sys.stdin:
         assert!(dial_ws(url, "guess".into(), None, ACP_KEEPALIVE)().await.is_err());
     }
 
+    // Nothing here is a process: the agent lives inside the Runtime that hosts it, as it does on a phone. The other
+    // Runtime reaches it over a socket all the same. This is the test a device without child processes can run.
+    #[tokio::test]
+    async fn an_agent_inside_its_host_is_reached_from_another_runtime() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let host = runtime();
+        let (to_agent, agent_reads) = tokio::io::duplex(64 * 1024);
+        let (mut agent_writes, from_agent) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_reads).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = match frame["method"].as_str() {
+                    Some("session/new") => json!({"sessionId":"s1"}),
+                    Some(_) if !frame["id"].is_null() => json!({"heard": frame["params"]}),
+                    _ => continue,
+                };
+                let answer = json!({"jsonrpc":"2.0","id":frame["id"],"result":result});
+                agent_writes.write_all(format!("{answer}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let stream = alwith_runtime_core::AgentStream {
+            input: Box::new(to_agent),
+            output: Box::new(from_agent),
+            stop: Box::new(|| Ok(())),
+            connected: None,
+        };
+        host.start_stream("agent".into(), metadata("window"), stream).await.unwrap();
+        let (notices, _noticed) = tokio::sync::mpsc::unbounded_channel();
+        let access = Arc::new(OneWord { asked: Mutex::new(Vec::new()), notices });
+        let entry = AcpEntry::new(Arc::clone(&host), access, LINK_OUTBOX_BYTES, LINK_ABANDONED_AFTER, ACP_KEEPALIVE);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://127.0.0.1:{}/acp", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, entry.router()).await.unwrap() });
+
+        let answer = drive(&runtime(), dial_ws(url, "word".into(), None, ACP_KEEPALIVE)).await;
+        assert_eq!(answer, json!({"heard":{"sessionId":"s1","text":"hello"}}));
+        let holder = host.run_states().into_iter().find(|state| state.session_id == "s1").unwrap().owner_id;
+        assert_eq!(holder, "friend:1");
+    }
+
     // A session asks for its holder while the holder has no connection: a notice goes out that names nothing. Back
     // on the connection the request is there, and the notice's token says which session it was, once.
     #[tokio::test]

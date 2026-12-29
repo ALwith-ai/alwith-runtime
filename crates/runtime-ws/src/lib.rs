@@ -701,6 +701,7 @@ pub async fn execute(
                         "provider": snapshot.provider,
                         "model": snapshot.model,
                         "connection": snapshot.connection,
+                        "connected": snapshot.connected,
                         "cpu": process.map_or(0.0, sysinfo::Process::cpu_usage),
                         "memMb": process.map_or(0.0, |process| process.memory() as f64 / (1024.0 * 1024.0)),
                         "uptimeSecs": process.map_or(0, sysinfo::Process::run_time)

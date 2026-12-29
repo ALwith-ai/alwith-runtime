@@ -6,7 +6,7 @@
 //! A connection that ends lets go of its sessions and nothing else: the agent runs on, a turn goes
 //! on, and a request for permission waits for whoever holds the session next.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -56,6 +56,8 @@ struct Served {
     lines: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// The sessions this connection opened, and whether it holds each now.
     sessions: Mutex<HashMap<String, bool>>,
+    /// The sessions the agent listed to this connection inside what it was granted.
+    listed: Mutex<HashSet<String>>,
     agent_exited: watch::Sender<bool>,
 }
 
@@ -159,6 +161,7 @@ impl Runtime {
             grant,
             lines: Mutex::new(Some(lines)),
             sessions: Mutex::new(HashMap::new()),
+            listed: Mutex::new(HashSet::new()),
             agent_exited,
         });
         let sink: Arc<dyn RuntimeEventSink> = served.clone();
@@ -290,6 +293,13 @@ impl Runtime {
                                         .and_then(Value::as_str)
                                         .is_some_and(|cwd| served.within_roots(cwd))
                                 });
+                                let mut listed = served.listed.lock().expect("served listed lock poisoned");
+                                listed.extend(
+                                    sessions
+                                        .iter()
+                                        .filter_map(|session| session.get("sessionId").and_then(Value::as_str))
+                                        .map(String::from),
+                                );
                             }
                             page
                         });
@@ -306,8 +316,10 @@ impl Runtime {
                 }
                 if method != "session/new" && !served.grant.roots.is_empty() {
                     let source = source.as_deref().ok_or_else(|| ResponseError::invalid_params("missing sessionId"))?;
-                    let directory = self.listed_directory(agent_id, source, holder).await?;
-                    if !served.within_roots(&directory) {
+                    // One it opened or was already shown is known to lie inside; any other is looked up.
+                    let known = served.sessions.lock().expect("served sessions lock poisoned").contains_key(source)
+                        || served.listed.lock().expect("served listed lock poisoned").contains(source);
+                    if !known && !served.within_roots(&self.listed_directory(agent_id, source, holder).await?) {
                         return Err(ResponseError::invalid_params(format!(
                             "session {source} is not open to this connection"
                         )));
@@ -426,6 +438,8 @@ mod tests {
 import json,sys
 def out(frame): print(json.dumps(frame),flush=True)
 opened=0
+lists=0
+cwds=[]
 turns={}
 for line in sys.stdin:
     frame=json.loads(line)
@@ -434,11 +448,13 @@ for line in sys.stdin:
         out({'jsonrpc':'2.0','id':frame['id'],'result':{'protocolVersion':2,'capabilities':{}}})
     elif method=='session/new':
         opened+=1
+        cwds.append(frame['params'].get('cwd','/'))
         out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessionId':'s%d'%opened}})
     elif method=='session/resume':
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{}})
+        out({'jsonrpc':'2.0','id':frame['id'],'result':{'listed':lists}})
     elif method=='session/list':
-        out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessions':[{'sessionId':'s%d'%(n+1),'cwd':'/'} for n in range(opened)]}})
+        lists+=1
+        out({'jsonrpc':'2.0','id':frame['id'],'result':{'sessions':[{'sessionId':'s%d'%(n+1),'cwd':cwds[n]} for n in range(opened)]}})
     elif method=='session/prompt':
         session=frame['params']['sessionId']
         turns['ask-'+session]=frame['id']
@@ -547,7 +563,7 @@ for line in sys.stdin:
             json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"s1","cwd":"/"}}),
         )
         .await;
-        assert_eq!(hear(&mut again).await, json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        assert_eq!(hear(&mut again).await, json!({"jsonrpc":"2.0","id":1,"result":{"listed":0}}));
         assert_eq!(hear(&mut again).await["id"], "ask-s1");
         assert_eq!(owner_of(&host, "s1"), "phone");
         say(&mut again, json!({"jsonrpc":"2.0","id":"ask-s1","result":{"outcome":"allow"}})).await;
@@ -598,17 +614,26 @@ for line in sys.stdin:
         let granted = tempfile::tempdir().expect("granted directory");
         let inside = granted.path().join("project");
         std::fs::create_dir(&inside).expect("project directory");
+        host.acp_request("agent", "session/new", json!({"cwd":inside}), None, "window").await.expect("one inside");
         let (mut remote, _served) = connect_within(&host, "remote", vec![granted.path().to_path_buf()]);
 
         let outside = granted.path().join("project/../..");
         say(&mut remote, json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":outside}})).await;
         assert!(hear(&mut remote).await["error"]["message"].as_str().expect("refusal").contains("not open"));
         say(&mut remote, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":inside}})).await;
-        assert_eq!(hear(&mut remote).await, json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s2"}}));
+        assert_eq!(hear(&mut remote).await, json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s3"}}));
 
         say(&mut remote, json!({"jsonrpc":"2.0","id":3,"method":"session/list","params":{}})).await;
-        assert_eq!(hear(&mut remote).await, json!({"jsonrpc":"2.0","id":3,"result":{"sessions":[]}}));
-        say(&mut remote, json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"s1"}})).await;
+        let listed = hear(&mut remote).await;
+        let ids: Vec<&str> =
+            listed["result"]["sessions"].as_array().unwrap().iter().map(|s| s["sessionId"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["s2", "s3"]);
+        // A session it was just shown is resumed without asking the agent for its list again.
+        say(&mut remote, json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"s2"}})).await;
+        assert_eq!(hear(&mut remote).await, json!({"jsonrpc":"2.0","id":4,"result":{"listed":1}}));
+        assert_eq!(owner_of(&host, "s2"), "remote");
+        // One it was never shown is looked up, and this one lies outside.
+        say(&mut remote, json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":{"sessionId":"s1"}})).await;
         assert!(hear(&mut remote).await["error"]["message"].as_str().expect("refusal").contains("not open"));
         assert_eq!(owner_of(&host, "s1"), "window");
     }
@@ -642,8 +667,30 @@ for line in sys.stdin:
         }
         let sink: Arc<dyn RuntimeEventSink> = Arc::new(Events(sender));
         client.add_sink(&sink);
+        #[derive(Default)]
+        struct Seen {
+            said: Vec<String>,
+            asked: usize,
+            link: Vec<bool>,
+        }
+        impl Seen {
+            fn take(&mut self, event: RuntimeEvent) {
+                match event {
+                    RuntimeEvent::AgentLink { connected, .. } => self.link.push(connected),
+                    RuntimeEvent::AcpNotification { params, .. } => {
+                        self.said.extend(params["update"]["content"]["text"].as_str().map(String::from));
+                    }
+                    RuntimeEvent::AcpAgentRequest { .. } => self.asked += 1,
+                    _ => {}
+                }
+            }
+        }
+        let mut seen = Seen::default();
         let (stream, mut connected) = dial_link(network.dial(), Duration::from_millis(10), LINK_OUTBOX_BYTES);
         client.start_stream("far".into(), metadata("app"), stream).await.expect("hold the far agent");
+        while seen.link.is_empty() {
+            seen.take(events.recv().await.expect("events"));
+        }
 
         client.acp_request("far", "session/new", json!({"cwd":"/"}), None, "app").await.unwrap();
         let turn = {
@@ -658,7 +705,11 @@ for line in sys.stdin:
 
         network.cut(true);
         connected.wait_for(|connected| !connected).await.unwrap();
-        assert_eq!(client.agent_snapshots().len(), 1);
+        // The agent is still held; what changed is said of the connection, not of the agent.
+        assert_eq!(client.agent_snapshots()[0].connected, Some(false));
+        while seen.link.last() != Some(&false) {
+            seen.take(events.recv().await.expect("events"));
+        }
         assert_eq!(owner_of(&host, "s1"), "link:1");
         // The answer is given while there is no network, and the window on the far machine starts a turn of its own
         // in another session: neither waits for the connection.
@@ -667,18 +718,16 @@ for line in sys.stdin:
         network.up();
 
         assert_eq!(turn.await.unwrap().unwrap()["answer"], json!({"outcome":"allow"}));
-        let mut said = Vec::new();
-        let mut asked = 0;
-        while let Ok(event) = events.try_recv() {
-            match event {
-                RuntimeEvent::AcpNotification { params, .. } => {
-                    said.extend(params["update"]["content"]["text"].as_str().map(String::from));
-                }
-                RuntimeEvent::AcpAgentRequest { .. } => asked += 1,
-                _ => {}
-            }
+        connected.wait_for(|connected| *connected).await.unwrap();
+        assert_eq!(client.agent_snapshots()[0].connected, Some(true));
+        while seen.link.last() != Some(&true) {
+            seen.take(events.recv().await.expect("events"));
         }
-        assert_eq!((said, asked), (vec!["working".to_string(), "done".to_string()], 1));
+        assert_eq!(seen.link, [true, false, true]);
+        while let Ok(event) = events.try_recv() {
+            seen.take(event);
+        }
+        assert_eq!((seen.said, seen.asked), (vec!["working".to_string(), "done".to_string()], 1));
         assert_eq!(owner_of(&host, "s1"), "link:1");
     }
 
@@ -738,6 +787,8 @@ for line in sys.stdin:
         while first.pending_agent_requests("s1").is_empty() {
             tokio::task::yield_now().await;
         }
+        // What the program wrote down before it died says whose agent is elsewhere.
+        assert_eq!(AttentionStore::open(storage.clone()).unwrap().read_elsewhere().unwrap(), ["s1"]);
         dead.store(true, Ordering::Release);
         network.cut(false);
 
@@ -775,7 +826,12 @@ for line in sys.stdin:
 
         let client = runtime();
         let (output, input) = tokio::io::split(near);
-        let stream = AgentStream { input: Box::new(input), output: Box::new(output), stop: Box::new(|| Ok(())) };
+        let stream = AgentStream {
+            input: Box::new(input),
+            output: Box::new(output),
+            stop: Box::new(|| Ok(())),
+            connected: None,
+        };
         client.start_stream("far".into(), metadata("app"), stream).await.expect("hold the far agent");
 
         let opened = client.acp_request("far", "session/new", json!({"cwd":"/"}), None, "app").await.unwrap();

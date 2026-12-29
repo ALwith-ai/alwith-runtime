@@ -22,24 +22,38 @@ pub struct AgentStream {
     pub output: Box<dyn AsyncRead + Send + Unpin>,
     /// Asks the agent to end; `output` ends once it has. Called at most once.
     pub stop: Stop,
+    /// For an agent on another machine: whether the connection to it is there right now. Such an agent does not
+    /// end with this Runtime. `None` for an agent that lives in this process.
+    pub connected: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 pub(crate) enum AgentLink {
     Process(AgentProcess),
-    /// What stops the agent, until it was asked to.
-    Stream(Option<Stop>),
+    /// What stops the agent, until it was asked to; and for one on another machine, whether the connection to it
+    /// is there right now.
+    Stream(Option<Stop>, Option<Connected>),
 }
 
+type Connected = tokio::sync::watch::Receiver<bool>;
+
 impl AgentLink {
-    pub(crate) fn stream(stop: Stop) -> Self {
-        Self::Stream(Some(stop))
+    pub(crate) fn stream(stop: Stop, connected: Option<Connected>) -> Self {
+        Self::Stream(Some(stop), connected)
+    }
+
+    /// For an agent on another machine, whether the connection to it is there right now.
+    pub(crate) fn connected(&self) -> Option<bool> {
+        match self {
+            Self::Process(_) => None,
+            Self::Stream(_, connected) => connected.as_ref().map(|connected| *connected.borrow()),
+        }
     }
 
     /// The process this machine can look at, for the listing of agents.
     pub(crate) fn process_id(&self) -> Option<u32> {
         match self {
             Self::Process(process) => process.id(),
-            Self::Stream(_) => None,
+            Self::Stream(..) => None,
         }
     }
 
@@ -48,14 +62,14 @@ impl AgentLink {
     pub(crate) fn port_scan_root(&self) -> Option<u32> {
         match self {
             Self::Process(process) => Some(process.id().expect("running ACP agent has process id")),
-            Self::Stream(_) => None,
+            Self::Stream(..) => None,
         }
     }
 
     pub(crate) fn start_stop(&mut self) -> io::Result<()> {
         match self {
             Self::Process(process) => process.start_kill(),
-            Self::Stream(stop) => stop.take().map_or(Ok(()), |stop| stop()),
+            Self::Stream(stop, _) => stop.take().map_or(Ok(()), |stop| stop()),
         }
     }
 
@@ -63,7 +77,7 @@ impl AgentLink {
         match self {
             Self::Process(process) => process.stop_and_wait().await.map(drop),
             // Called once the agent's output has ended: there is nothing left to wait for.
-            Self::Stream(_) => self.start_stop(),
+            Self::Stream(..) => self.start_stop(),
         }
     }
 }
@@ -71,7 +85,7 @@ impl AgentLink {
 impl Drop for AgentLink {
     fn drop(&mut self) {
         // A process stops its own group when it is dropped.
-        if let Self::Stream(stop) = self
+        if let Self::Stream(stop, _) = self
             && let Some(stop) = stop.take()
             && let Err(error) = stop()
         {

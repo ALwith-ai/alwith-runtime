@@ -20,7 +20,7 @@ pub use alwith_runtime_protocol::{
     AgentMetadata, AttachInfo, FrameDirection, PendingAgentRequest, ResponseError, RunState, RuntimeEvent,
     SessionEventFrame, SessionLifecycleFrame, SessionRunState, SessionTask,
 };
-pub use attention::{AttentionStore, ProcessLease, RUNTIME_RESTARTED};
+pub use attention::{AttentionStore, ProcessLease, RUNTIME_RESTARTED, RUNTIME_RESTARTED_AGENT_ELSEWHERE};
 pub use journal::{Journal, JournalOp, SESSION_JOURNAL_MAX_BYTES};
 pub use link::AgentStream;
 pub use resume::{
@@ -513,11 +513,21 @@ impl RuntimeRegistry {
 
     /// Bring back the sessions a previous Runtime persisted, in their recovered form
     /// (`attention::recovered`); their versions continue from where that Runtime left them.
-    pub fn restore_run_states(&mut self, persisted: Vec<SessionRunState>, now_ms: i64) {
+    pub fn restore_run_states(&mut self, persisted: Vec<SessionRunState>, elsewhere: &[String], now_ms: i64) {
         for state in persisted {
+            let far = elsewhere.contains(&state.session_id);
             self.published.insert(state.session_id.clone(), state.clone());
-            self.run_states.insert(state.session_id.clone(), attention::recovered(state, now_ms));
+            self.run_states.insert(state.session_id.clone(), attention::recovered(state, far, now_ms));
         }
+    }
+
+    /// The sessions these agents have.
+    pub fn sessions_of(&self, agent_ids: &[String]) -> Vec<String> {
+        agent_ids
+            .iter()
+            .filter_map(|agent_id| self.tracks.get(agent_id))
+            .flat_map(|track| track.sessions.iter().cloned())
+            .collect()
     }
 
     /// The snapshot to publish and persist. Every entry whose attention state differs from the
