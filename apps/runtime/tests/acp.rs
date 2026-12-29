@@ -1,5 +1,7 @@
 //! The program itself, as another machine meets it: started with `--acp`, speaking its own protocol on stdio at
 //! the same time, and held from a second program through a `launch` that names it.
+//! The agent in these tests is a script of the system's Python, as in the unit tests: Unix only.
+#![cfg(unix)]
 
 use std::process::Stdio;
 use std::time::Duration;
