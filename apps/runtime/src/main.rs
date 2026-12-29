@@ -40,11 +40,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use alwith_runtime_core::{
-    AcpGrant, AgentMetadata, AgentStream, AttentionStore, Journal, LINK_ABANDONED_AFTER, LINK_OUTBOX_BYTES, LINK_RETRY,
-    ResponseError, Runtime, dial_link,
+    AcpGrant, AgentMetadata, AgentStream, AttentionStore, Journal, LINK_ABANDONED_AFTER, LINK_OUTBOX_BYTES,
+    ResponseError, Runtime,
 };
 use alwith_runtime_modules::{ModuleExtension, ModuleHost};
-use alwith_runtime_ws::acp::{ACP_KEEPALIVE, AcpAccess, AcpEntry, AcpIdentity, dial_ws, pinned};
+use alwith_runtime_ws::acp::{ACP_KEEPALIVE, AcpAccess, AcpEntry, AcpIdentity, remote_agent};
 use alwith_runtime_ws::{AgentLauncher, ConnectionState, Extension, RuntimeCommand, RuntimeServer, execute};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -83,30 +83,6 @@ struct StartParams {
     /// by Runtime.
     #[serde(default)]
     connection: String,
-}
-
-/// The `launch` of an agent on another machine. The labels are for the run state, as they are for a process.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteParams {
-    remote: RemoteAddress,
-    #[serde(default)]
-    engine: String,
-    #[serde(default)]
-    provider: String,
-    provider_revision: Option<u64>,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    connection: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemoteAddress {
-    url: String,
-    token: String,
-    /// The certificate the address presents, when it is a machine's own and no authority's.
-    fingerprint: Option<String>,
 }
 
 /// `--acp`: one agent for every link, started with `launch` when the first link opens and again if it has exited.
@@ -320,25 +296,7 @@ impl AgentLauncher for TableLauncher {
     async fn connect(
         &self, _agent_id: &str, owner_id: &str, params: &Value,
     ) -> Result<Option<(AgentStream, AgentMetadata)>, String> {
-        if params.get("remote").is_none() {
-            return Ok(None);
-        }
-        let params: RemoteParams =
-            serde_json::from_value(params.clone()).map_err(|error| format!("start params: {error}"))?;
-        let trusted = params.remote.fingerprint.as_deref().map(pinned).transpose()?;
-        let dial = dial_ws(params.remote.url, params.remote.token, trusted, ACP_KEEPALIVE);
-        let (stream, _) = dial_link(dial, LINK_RETRY, LINK_OUTBOX_BYTES);
-        Ok(Some((
-            stream,
-            AgentMetadata {
-                owner_id: owner_id.to_string(),
-                engine: params.engine,
-                provider: params.provider,
-                provider_revision: params.provider_revision,
-                model: params.model,
-                connection: params.connection,
-            },
-        )))
+        remote_agent(owner_id, params)
     }
 
     fn version(&self) -> String {

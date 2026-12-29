@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use alwith_runtime_core::{
-    AcpGrant, LinkDial, LinkHost, LinkReader, LinkWriter, MAX_MESSAGE_BYTES, RunState, Runtime, RuntimeEvent,
-    RuntimeEventSink,
+    AcpGrant, AgentMetadata, AgentStream, LINK_OUTBOX_BYTES, LINK_RETRY, LinkDial, LinkHost, LinkReader, LinkWriter,
+    MAX_MESSAGE_BYTES, RunState, Runtime, RuntimeEvent, RuntimeEventSink, dial_link,
 };
 use async_trait::async_trait;
 use axum::Router;
@@ -31,6 +31,7 @@ use hyper_util::service::TowerToHyperService;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::net::TcpListener;
@@ -432,6 +433,55 @@ pub fn dial_ws(url: String, token: String, tls: Option<Arc<rustls::ClientConfig>
             ))
         })
     })
+}
+
+/// The `launch` of an agent on another machine. The labels are for the run state, as they are for a process.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteParams {
+    remote: RemoteAddress,
+    #[serde(default)]
+    engine: String,
+    #[serde(default)]
+    provider: String,
+    provider_revision: Option<u64>,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    connection: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteAddress {
+    url: String,
+    token: String,
+    /// The certificate the address presents, when it is a machine's own and no authority's.
+    fingerprint: Option<String>,
+}
+
+/// The agent a `launch` with `remote` names: one on another machine, held over a link that is restored when it
+/// breaks. `None` for a `launch` without `remote`. Every host answers its launcher's `connect` with this, so a
+/// desktop and a phone reach another machine the same way.
+pub fn remote_agent(owner_id: &str, launch: &Value) -> Result<Option<(AgentStream, AgentMetadata)>, String> {
+    if launch.get("remote").is_none() {
+        return Ok(None);
+    }
+    let params: RemoteParams =
+        serde_json::from_value(launch.clone()).map_err(|error| format!("start params: {error}"))?;
+    let trusted = params.remote.fingerprint.as_deref().map(pinned).transpose()?;
+    let dial = dial_ws(params.remote.url, params.remote.token, trusted, ACP_KEEPALIVE);
+    let (stream, _) = dial_link(dial, LINK_RETRY, LINK_OUTBOX_BYTES);
+    Ok(Some((
+        stream,
+        AgentMetadata {
+            owner_id: owner_id.to_string(),
+            engine: params.engine,
+            provider: params.provider,
+            provider_revision: params.provider_revision,
+            model: params.model,
+            connection: params.connection,
+        },
+    )))
 }
 
 #[cfg(test)]

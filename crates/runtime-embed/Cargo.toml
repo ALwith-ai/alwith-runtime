@@ -1,0 +1,24 @@
+[package]
+name = "alwith-runtime-embed"
+description = "The Runtime inside an app that starts no processes: a phone holds the engine linked into it and the agents of other machines the same way"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# An app links it statically or loads it; a Rust host uses it as a crate.
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+alwith-runtime-core = { path = "../runtime-core" }
+alwith-runtime-stdio = { path = "../runtime-stdio" }
+alwith-runtime-ws = { path = "../runtime-ws" }
+async-trait = "0.1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-util", "rt", "sync"] }
+
+[dev-dependencies]
+alwith-runtime-fixture = { path = "../runtime-fixture" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "time"] }

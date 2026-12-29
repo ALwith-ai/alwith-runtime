@@ -91,6 +91,21 @@ Module events `{type:"_runtime/service",connectionId,event}` become
 `_runtime/disconnect` event requests that connection's shutdown. Runtime rejects private
 operation access from ordinary clients and disconnects affected clients if their module exits.
 
+## Inside an app
+
+A phone starts no processes, so there the Runtime is a library the app links: `crates/runtime-embed`, a static or a dynamic library with three functions, declared in `crates/runtime-embed/include/alwith_runtime.h`. The app speaks the same protocol to it as a desktop does over stdio, one JSON object a line each way.
+
+- `alwith_runtime_start(storage, receive, context)` starts it; `receive` gets each line it sends.
+- `alwith_runtime_send(runtime, line)` gives it a line.
+- `alwith_runtime_engine(runtime, name, start, send)` names an engine linked into the app: a function that starts it and one that gives it a line. The Runtime and the engine know nothing of each other; the app that links both names the one to the other.
+
+`start` with `"launch": {"engine": "<name>"}` holds that engine, and with `"launch": {"remote": {"url", "token", "fingerprint"}}` an agent on another machine. After that the two are asked, recorded and listed alike.
+
+```sh
+IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release -p alwith-runtime-embed --target aarch64-apple-ios
+cargo build --release -p alwith-runtime-embed --target aarch64-linux-android   # with the NDK's clang as CC and linker
+```
+
 ## Protocol
 
 The full reference an outsider builds against is [alwith-api/PROTOCOL.md](https://github.com/nyssance/alwith-api/blob/main/PROTOCOL.md). Summary:

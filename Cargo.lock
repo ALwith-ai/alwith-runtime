@@ -53,6 +53,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "alwith-runtime-embed"
+version = "0.6.3"
+dependencies = [
+ "alwith-runtime-core",
+ "alwith-runtime-fixture",
+ "alwith-runtime-stdio",
+ "alwith-runtime-ws",
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "alwith-runtime-fixture"
 version = "0.6.3"
 dependencies = [
