@@ -31,3 +31,41 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun test ./scripts/__tests__/check-windows-runtime.test.ts
       - run: cargo test --locked --workspace
+
+  # The Runtime as an app links it, for the devices no other job builds for.
+  embed:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: aarch64-linux-android
+          - runner: macos-15
+            target: aarch64-apple-ios
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: alwith-runtime
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: alwith-runtime
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: alwith-runtime
+          key: ${{ matrix.target }}
+      - if: matrix.target == 'aarch64-linux-android'
+        run: |
+          tools="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "$tools" >> "$GITHUB_PATH"
+          echo "CC_aarch64_linux_android=$tools/aarch64-linux-android34-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$tools/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$tools/aarch64-linux-android34-clang" >> "$GITHUB_ENV"
+      - run: cargo clippy --locked --package alwith-runtime-embed --target ${{ matrix.target }} -- -D warnings
+      - run: cargo build --locked --package alwith-runtime-embed --target ${{ matrix.target }}

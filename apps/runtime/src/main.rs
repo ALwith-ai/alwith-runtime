@@ -19,7 +19,8 @@
 //! `{ "remote": { "url": "wss://host/acp", "token": "..." }, "engine": "codex", "provider": "...", "model": "..." }`.
 //!
 //! A host that decides while it runs asks instead: `acpServe` with `{ "address": "IP:PORT", "token", "launch",
-//! "roots"?, "identity"? }` serves the same over TLS with a certificate of this machine's own and answers
+//! "roots"?, "directory"?, "identity"? }` serves the same over TLS with a certificate of this machine's own
+//! (`directory` is where a session opens when the other machine, which knows no directory here, names none) and answers
 //! `{ "address", "fingerprint", "identity" }`; the host keeps `identity` and hands it back the next time, so the
 //! fingerprint stays what the other side was told. That side adds it to its launch: `"remote": { "url":
 //! "wss://IP:PORT/acp", "token", "fingerprint" }`. `acpStop` takes it all back: no new connections, every link
@@ -92,6 +93,7 @@ struct SharedAgent {
     token: String,
     launch: Value,
     roots: Vec<std::path::PathBuf>,
+    directory: Option<std::path::PathBuf>,
     starting: tokio::sync::Mutex<()>,
 }
 
@@ -112,7 +114,11 @@ impl AcpAccess for SharedAgent {
             let (mut command, metadata) = self.launcher.prepare(SHARED_AGENT, "", self.launch.clone()).await?;
             self.runtime.start(SHARED_AGENT.to_string(), metadata, &mut command).await?;
         }
-        Ok(AcpGrant { roots: self.roots.clone(), ..AcpGrant::new(SHARED_AGENT, format!("{peer}:{link}")) })
+        Ok(AcpGrant {
+            roots: self.roots.clone(),
+            directory: self.directory.clone(),
+            ..AcpGrant::new(SHARED_AGENT, format!("{peer}:{link}"))
+        })
     }
 }
 
@@ -124,6 +130,8 @@ struct ServeParams {
     launch: Value,
     #[serde(default)]
     roots: Vec<std::path::PathBuf>,
+    /// Where a session opens when the other machine names no directory.
+    directory: Option<std::path::PathBuf>,
     identity: Option<AcpIdentity>,
 }
 
@@ -163,6 +171,7 @@ impl HostExtension {
             token: params.token,
             launch: params.launch,
             roots: params.roots,
+            directory: params.directory,
             starting: tokio::sync::Mutex::new(()),
         });
         let entry =
@@ -462,6 +471,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(roots) => serde_json::from_str(&roots)?,
                 Err(_) => Vec::new(),
             },
+            directory: None,
             starting: tokio::sync::Mutex::new(()),
         });
         let entry = AcpEntry::new(Arc::clone(&runtime), access, LINK_OUTBOX_BYTES, LINK_ABANDONED_AFTER, ACP_KEEPALIVE);

@@ -38,6 +38,8 @@ pub struct AcpGrant {
     pub holder: String,
     /// The directories sessions may be opened in, and everything under them. Empty: anywhere.
     pub roots: Vec<PathBuf>,
+    /// Where a session opens when the other machine names no directory: it knows none of this machine's.
+    pub directory: Option<PathBuf>,
     /// The tokens of the notices this connection may trade in, if it was sent any.
     pub attention: Option<AttentionLookup>,
 }
@@ -45,7 +47,7 @@ pub struct AcpGrant {
 impl AcpGrant {
     /// The whole agent's reach of directories, and no notices.
     pub fn new(agent_id: impl Into<String>, holder: impl Into<String>) -> Self {
-        Self { agent_id: agent_id.into(), holder: holder.into(), roots: Vec::new(), attention: None }
+        Self { agent_id: agent_id.into(), holder: holder.into(), roots: Vec::new(), directory: None, attention: None }
     }
 }
 
@@ -309,6 +311,15 @@ impl Runtime {
             }
             "session/new" | "session/resume" | "session/fork" => {
                 let source = params.get("sessionId").and_then(Value::as_str).map(String::from);
+                let mut params = params;
+                if method == "session/new" && params.get("cwd").is_none_or(Value::is_null) {
+                    let directory = served.grant.directory.as_ref().ok_or_else(|| {
+                        ResponseError::invalid_params(
+                            "missing cwd: this machine names no directory to open sessions in",
+                        )
+                    })?;
+                    params["cwd"] = json!(directory);
+                }
                 if let Some(directory) = params.get("cwd").and_then(Value::as_str)
                     && !served.within_roots(directory)
                 {
@@ -603,6 +614,31 @@ mod tests {
         say(&mut remote, json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":{"sessionId":"s1"}})).await;
         assert!(hear(&mut remote).await["error"]["message"].as_str().expect("refusal").contains("not open"));
         assert_eq!(owner_of(&host, "s1"), "window");
+    }
+
+    // Another machine knows no directory of this one: a session it opens without naming one opens where the
+    // host said, and without that it is refused.
+    #[tokio::test]
+    async fn a_session_opened_without_a_directory_opens_where_the_host_said() {
+        let host = host().await;
+        let offered = tempfile::tempdir().expect("offered directory");
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let (input, output) = tokio::io::split(far);
+        let grant = AcpGrant { directory: Some(offered.path().to_path_buf()), ..AcpGrant::new("agent", "remote") };
+        let serving = Arc::clone(&host);
+        let _served = tokio::spawn(async move { serving.serve_acp(grant, input, output).await });
+        let (read, write) = tokio::io::split(near);
+        let mut remote = (BufReader::new(read).lines(), write);
+
+        say(&mut remote, json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"mcpServers":[]}})).await;
+        assert_eq!(hear(&mut remote).await, json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}));
+        let states = host.run_states();
+        let opened = states.iter().find(|session| session.session_id == "s1").expect("the session is recorded");
+        assert_eq!(Some(opened.cwd.as_str()), offered.path().to_str());
+
+        let (mut bare, _served) = connect(&host, "other");
+        say(&mut bare, json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}})).await;
+        assert!(hear(&mut bare).await["error"]["message"].as_str().expect("refusal").contains("missing cwd"));
     }
 
     // The whole path over a network that breaks: this machine's Runtime holds the far agent through a link. The
