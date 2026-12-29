@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-modules",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "alwith-runtime-protocol",
  "bytes",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-modules"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-stdio",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-protocol"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-stdio"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-ws",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "alwith-runtime-ws"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "alwith-runtime-core",
  "alwith-runtime-stdio",
