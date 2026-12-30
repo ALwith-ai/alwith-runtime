@@ -22,6 +22,8 @@ RUN mkdir /opt/codex && cd /opt/codex && bun add @openai/codex@${CODEX} \
 COPY --from=runtime /src/target/release/alwith-runtime /usr/local/bin/alwith-runtime
 COPY --from=adapter codex-acp-v2.mjs /opt/adapter/codex-acp-v2.mjs
 COPY examples/sandbox.ts /opt/sandbox.ts
+# The sandbox's directory is its user's, also when it is a new volume.
+RUN mkdir /sandbox && chown bun:bun /sandbox
 ENV SANDBOX_RUNTIME=/usr/local/bin/alwith-runtime \
     SANDBOX_ENGINE='{"command":"/usr/local/bin/bun","args":["--no-install","/opt/adapter/codex-acp-v2.mjs"],"env":{"CODEX_PATH":"/usr/local/bin/codex"}}' \
     SANDBOX_HOME=/sandbox \
