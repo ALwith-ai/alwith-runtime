@@ -195,13 +195,18 @@ async fn a_device_is_let_in_by_itself_and_taken_back_by_itself() {
     assert!(near.call("acpRequest", new("tablet", "/")).await.is_err());
     let inside = open.path().to_str().unwrap();
     assert_eq!(near.call("acpRequest", new("tablet", inside)).await.unwrap(), json!({ "sessionId": "s2" }));
-    assert_eq!(
-        far.call("acpServing", Value::Null).await.unwrap()["devices"],
-        json!([
-            { "links": [{ "link": 1, "connected": true }], "name": "phone" },
-            { "links": [{ "link": 2, "connected": true }], "name": "tablet" },
-        ])
-    );
+    // Each has the one link it opened. Which of the two arrived first is theirs to race for.
+    let devices = far.call("acpServing", Value::Null).await.unwrap()["devices"].clone();
+    let seen: Vec<(&str, Vec<bool>)> = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|device| {
+            let links = device["links"].as_array().unwrap();
+            (device["name"].as_str().unwrap(), links.iter().map(|link| link["connected"] == true).collect())
+        })
+        .collect();
+    assert_eq!(seen, [("phone", vec![true]), ("tablet", vec![true])]);
 
     // The tablet is taken back. Its agent ends on the other side; the phone's goes on.
     far.call("acpRevoke", json!({ "name": "tablet" })).await.unwrap();
