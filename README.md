@@ -134,6 +134,13 @@ SANDBOX_ENGINE='{"command": "bun", "args": ["codex-acp-v2.mjs"], "env": {"CODEX_
 bun examples/sandbox.ts
 ```
 
+`examples/sandbox.Dockerfile` is the same as an image, for a machine that is somewhere else. The directory it is given is the sandbox's own: the agent's home and keys, the sessions and the line to pair with are in it, so a new container over the same directory is the same sandbox. It publishes no port; a machine that does not reach it meets it at the relay.
+
+```sh
+docker build -f examples/sandbox.Dockerfile --build-context adapter=<directory holding codex-acp-v2.mjs> -t alwith-sandbox .
+docker run -v <a directory of its own>:/sandbox -e SANDBOX_RELAY=wss://relay.alwith.ai/v1/ws alwith-sandbox
+```
+
 ## Protocol
 
 The full reference an outsider builds against is [alwith-api/PROTOCOL.md](https://github.com/nyssance/alwith-api/blob/main/PROTOCOL.md). Summary:
