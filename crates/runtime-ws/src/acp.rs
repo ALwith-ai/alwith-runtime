@@ -177,17 +177,9 @@ impl AcpEntry {
     ) -> Result<impl Future<Output = ()> + Send + 'static, String> {
         let (acceptor, fingerprint) = (identity.acceptor()?, identity.fingerprint()?);
         let router = self.router();
-        // Signed once here, so that a key the relay could not check is said before anything stands.
-        identity.proof("")?;
-        let identity = identity.clone();
-        Ok(crate::relay::stand(
-            relay,
-            fingerprint,
-            ACP_KEEPALIVE,
-            LINK_RETRY,
-            move |word| identity.proof(word),
-            move |stream| drop(tokio::spawn(secured(acceptor.clone(), router.clone(), stream))),
-        ))
+        Ok(crate::relay::stand(relay, fingerprint, ACP_KEEPALIVE, LINK_RETRY, move |stream| {
+            drop(tokio::spawn(secured(acceptor.clone(), router.clone(), stream)))
+        }))
     }
 }
 
@@ -231,23 +223,6 @@ impl AcpIdentity {
     /// What the other side checks the certificate against: its SHA-256, in hex.
     pub fn fingerprint(&self) -> Result<String, String> {
         Ok(hex::encode(Sha256::digest(self.certificate()?)))
-    }
-
-    /// What a relay is answered with when it asks this machine to prove the fingerprint it stands under: the
-    /// certificate, and the relay's word signed with its key.
-    fn proof(&self, word: &str) -> Result<Value, String> {
-        let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes()).map_err(|error| format!("key: {error}"))?;
-        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).map_err(|error| format!("key: {error}"))?;
-        let (signer, scheme) = crate::relay::SCHEMES
-            .iter()
-            .find_map(|(scheme, name)| Some((key.choose_scheme(&[*scheme])?, name)))
-            .ok_or("key: it signs with no scheme a relay checks")?;
-        let signature = signer.sign(&crate::relay::challenge(word)).map_err(|error| format!("key: {error}"))?;
-        Ok(serde_json::json!({
-            "certificate": hex::encode(self.certificate()?),
-            "scheme": scheme,
-            "signature": hex::encode(signature),
-        }))
     }
 
     fn acceptor(&self) -> Result<tokio_rustls::TlsAcceptor, String> {
@@ -887,26 +862,62 @@ mod tests {
         assert!(dial_ws(url, "word".into(), Some(trusting), None, ACP_KEEPALIVE)().await.is_err());
     }
 
-    // A machine nobody reaches at its address is met at a relay: it stands there under its fingerprint, and
-    // the other side speaks to it the TLS it would have spoken directly, trusting the same certificate. The
-    // relay lets through neither another certificate nor a machine that does not stand there.
+    /// The relay ALwith's devices meet at, as far as these tests need it: each side is there under the name
+    /// it came with, what it sends is handed as it was sent to whoever is there under the name it is `to`,
+    /// and it is told when nobody is.
+    fn mailbox() -> Router {
+        type There = Arc<Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>>;
+        async fn device(
+            upgrade: WebSocketUpgrade, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+            State(there): State<There>,
+        ) -> axum::response::Response {
+            let name = query["device"].clone();
+            upgrade.on_upgrade(async move |socket| {
+                let (mut sink, mut stream) = socket.split();
+                let (mine, mut handed) = tokio::sync::mpsc::unbounded_channel::<String>();
+                there.lock().unwrap().insert(name.clone(), mine.clone());
+                loop {
+                    tokio::select! {
+                        text = handed.recv() => {
+                            if sink.send(Message::Text(text.unwrap().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        message = stream.next() => {
+                            let Some(Ok(message)) = message else { break };
+                            let Message::Text(text) = message else { continue };
+                            let to = serde_json::from_str::<Value>(&text).unwrap()["to"].as_str().unwrap().to_string();
+                            let peer = there.lock().unwrap().get(&to).cloned();
+                            if peer.is_none_or(|peer| peer.send(text.to_string()).is_err()) {
+                                let _ = mine.send(json!({"type": "relay-error", "code": "peer-offline", "to": to}).to_string());
+                            }
+                        }
+                    }
+                }
+                there.lock().unwrap().retain(|_, other| !other.same_channel(&mine));
+            })
+        }
+        Router::new().route("/v1/ws", get(device)).with_state(There::default())
+    }
+
+    // A machine nobody reaches at its address is met at a relay: it is there under its fingerprint, and the
+    // other side speaks to it the TLS it would have spoken directly, trusting the same certificate. Neither
+    // another certificate nor a machine that is not there is let through.
     #[tokio::test]
     async fn a_machine_that_is_not_reached_is_met_at_a_relay() {
         let (_host, _access, _port, entry, _notices) = serving_with_notices(ACP_KEEPALIVE).await;
         let identity = AcpIdentity::generate().unwrap();
         let fingerprint = identity.fingerprint().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        tokio::spawn(
-            async move { axum::serve(listener, crate::relay::relay_router(ACP_KEEPALIVE * 3)).await.unwrap() },
-        );
+        let relay = format!("ws://127.0.0.1:{}/v1/ws", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, mailbox()).await.unwrap() });
         // An address nothing listens at: the listener that had it is gone.
         let nowhere = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
         let url = format!("wss://127.0.0.1:{nowhere}/acp");
         let met = |machine: &str| Some(Relayed { relay: relay.clone(), machine: machine.to_string() });
         let trusting = pinned(&fingerprint).unwrap();
 
-        // Before it stands there, the relay knows no such machine.
+        // Before it stands there, nobody is at the relay under its name.
         assert!(
             dial_ws(url.clone(), "word".into(), Some(trusting.clone()), met(&fingerprint), ACP_KEEPALIVE)()
                 .await
@@ -940,30 +951,16 @@ mod tests {
         );
         standing.abort();
 
-        // Nobody stands in this machine's place without its key: one that shows its certificate and signs
-        // with another key is not let stand, so the machine is not met there any more.
-        while
-            dial_ws(url.clone(), "word".into(), Some(pinned(&fingerprint).unwrap()), met(&fingerprint), ACP_KEEPALIVE)()
-                .await
-                .is_ok()
-        {
-            tokio::task::yield_now().await;
-        }
-        let forged =
-            AcpIdentity { certificate: identity.certificate.clone(), key: AcpIdentity::generate().unwrap().key };
-        let (stood, _) =
-            tokio_tungstenite::connect_async(format!("{relay}/v1/host?machine={fingerprint}")).await.unwrap();
-        let (mut sink, mut stream) = stood.split();
-        let Some(Ok(tungstenite::Message::Text(asked))) = stream.next().await else { panic!("the relay asks first") };
-        let word = serde_json::from_str::<Value>(&asked).unwrap()["prove"].as_str().unwrap().to_string();
-        sink.send(tungstenite::Message::Text(forged.proof(&word).unwrap().to_string().into())).await.unwrap();
-        // The relay ends the connection, and knows no such machine.
-        while let Some(Ok(_)) = stream.next().await {}
+        // Whoever takes this machine's name at the relay without its key is not taken for it.
+        let taken =
+            tokio::spawn(entry.clone().serve_relayed(relay.clone(), &AcpIdentity::generate().unwrap()).unwrap());
+        let (_named, _) = tokio_tungstenite::connect_async(format!("{relay}?device={fingerprint}")).await.unwrap();
         assert!(
             dial_ws(url, "word".into(), Some(pinned(&fingerprint).unwrap()), met(&fingerprint), ACP_KEEPALIVE)()
                 .await
                 .is_err()
         );
+        taken.abort();
     }
 
     // A machine met at the relay because its address did not answer is reached at the address again once it
@@ -976,11 +973,8 @@ mod tests {
         let identity = AcpIdentity::generate().unwrap();
         let fingerprint = identity.fingerprint().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let relaying =
-            tokio::spawn(
-                async move { axum::serve(listener, crate::relay::relay_router(ACP_KEEPALIVE)).await.unwrap() },
-            );
+        let relay = format!("ws://127.0.0.1:{}/v1/ws", listener.local_addr().unwrap().port());
+        let relaying = tokio::spawn(async move { axum::serve(listener, mailbox()).await.unwrap() });
         let address = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         let standing = tokio::spawn(entry.clone().serve_relayed(relay.clone(), &identity).unwrap());
         let dial = dial_ws(

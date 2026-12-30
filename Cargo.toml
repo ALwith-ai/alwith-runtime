@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/runtime-protocol", "crates/runtime-core", "crates/runtime-ws", "crates/runtime-stdio", "crates/runtime-modules", "crates/runtime-fixture", "crates/runtime-embed", "apps/runtime", "apps/relay"]
+members = ["crates/runtime-protocol", "crates/runtime-core", "crates/runtime-ws", "crates/runtime-stdio", "crates/runtime-modules", "crates/runtime-fixture", "crates/runtime-embed", "apps/runtime"]
 
 [workspace.package]
-version = "0.6.5"
+version = "0.6.6"
 edition = "2024"
 license = "UNLICENSED"
 publish = false

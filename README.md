@@ -118,13 +118,9 @@ The other side is told one line, `wss://address/acp#token=…&fingerprint=…`, 
 
 ### A relay
 
-Two machines that do not reach each other, a phone away from the desktop's network, meet at a relay. The serving machine names it in `acpServe` and stands there under its fingerprint; the other names it in `remote`, tries the address first each time it connects, and meets the machine at the relay when the address is not reached. What passes through is the TLS the two would have spoken directly, with the same certificate and the same token inside, so the relay reads nothing and lets nobody in. `apps/relay` is the relay as a program:
+Two machines that do not reach each other, a phone away from the desktop's network, meet at a relay. The serving machine names it in `acpServe` and is there under its fingerprint; the other names it in `remote`, tries the address first each time it connects, and meets the machine at the relay when the address is not reached. While it is met there the address is asked again, and the connection moves back once it answers.
 
-```sh
-RELAY_ADDRESS=0.0.0.0:8788 cargo run -p alwith-relay
-```
-
-It speaks plain WebSocket, for a gateway in front of it to give it a certificate. A machine stands under a fingerprint only after it has shown the certificate with that fingerprint and signed the relay's word with its key, so nobody stands in the place of a machine whose key it does not hold.
+The relay is the one ALwith's devices already meet at, named by its whole address, `wss://relay.alwith.ai/v1/ws`. Each side is there under a name, `?device=<name>`, and the relay hands what is sent `to` a name to whoever is there under it. What the two send each other is the TLS they would have spoken directly, a chunk a message, with the same certificate and the same token inside: the relay reads nothing, and whoever takes a machine's name there without its key is met by nobody.
 
 ### A sandbox
 
