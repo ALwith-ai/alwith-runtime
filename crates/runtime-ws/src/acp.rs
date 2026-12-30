@@ -963,6 +963,51 @@ mod tests {
         taken.abort();
     }
 
+    // Far more than a window passes through the relay each way, whole and in order, though the side that
+    // takes it is slow: the side that sends waits for what was taken.
+    #[tokio::test]
+    async fn what_passes_through_the_relay_waits_for_the_side_that_takes_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("ws://127.0.0.1:{}/v1/ws", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, mailbox()).await.unwrap() });
+        let (came, mut coming) = tokio::sync::mpsc::unbounded_channel();
+        let standing = tokio::spawn(crate::relay::stand(
+            relay.clone(),
+            "machine".into(),
+            ACP_KEEPALIVE,
+            Duration::from_millis(10),
+            move |stream| drop(came.send(stream)),
+        ));
+        let sent: Vec<u8> = (0..6_000_000u32).map(|at| (at % 251) as u8).collect();
+        let (mut near, mut far) = loop {
+            let (mut near, _) = crate::relay::join_relay(&relay, "machine").await.unwrap();
+            near.write_all(&sent[..1]).await.unwrap();
+            // The machine is there once the relay has it.
+            if let Ok(Some(far)) = tokio::time::timeout(Duration::from_millis(200), coming.recv()).await {
+                break (near, far);
+            }
+        };
+        let writing = {
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                near.write_all(&sent[1..]).await.unwrap();
+                let mut back = vec![0; sent.len()];
+                near.read_exact(&mut back).await.unwrap();
+                back
+            })
+        };
+        let mut taken = vec![0; sent.len()];
+        for part in taken.chunks_mut(500_000) {
+            far.read_exact(part).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(taken == sent);
+        far.write_all(&taken).await.unwrap();
+        assert!(writing.await.unwrap() == sent);
+        standing.abort();
+    }
+
     // A machine met at the relay because its address did not answer is reached at the address again once it
     // does: the connection through the relay is given up, and the next one needs no relay.
     #[tokio::test]
