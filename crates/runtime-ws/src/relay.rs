@@ -15,6 +15,9 @@
 //! its own certificate, the other trusts it by its fingerprint and says its token inside. The relay reads none
 //! of it. It does not ask who a name belongs to either, and need not: whoever takes a machine's name without
 //! its key is met by nobody, since the certificate is what the other side checks.
+//!
+//! A machine whose only way out is a proxy comes to the relay through it: the proxy is the one the environment
+//! names for the relay's address, as `HTTPS_PROXY` and `NO_PROXY` do for every other program.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,11 +25,14 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::client::proxy::matcher::Matcher;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite;
+use tokio_tungstenite::tungstenite::http::Uri;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite};
 
 /// How many bytes one message carries at most.
 const CHUNK: usize = 32 * 1024;
@@ -44,6 +50,21 @@ enum Arrived {
 /// The relay's address with the name this side is there under.
 fn named(relay: &str, device: &str) -> String {
     format!("{relay}{}device={device}", if relay.contains('?') { '&' } else { '?' })
+}
+
+/// Opens the WebSocket at `url`, through the proxy `proxies` names for that address when it names one.
+async fn reach(url: String, proxies: &Matcher) -> std::io::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    use std::io::Error;
+    // A proxy is named for `http` and `https` addresses, which is what `ws` and `wss` are to it.
+    let asked: Uri = url.replacen("ws", "http", 1).parse().map_err(Error::other)?;
+    let Some(proxy) = proxies.intercept(&asked) else {
+        return tokio_tungstenite::connect_async(url).await.map(|(socket, _)| socket).map_err(Error::other);
+    };
+    let port = |uri: &Uri| uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+    let host = |uri: &Uri| uri.host().map(str::to_string).ok_or_else(|| Error::other(format!("{uri} names no host")));
+    let mut stream = TcpStream::connect((host(proxy.uri())?, port(proxy.uri()))).await?;
+    async_http_proxy::http_connect_tokio(&mut stream, &host(&asked)?, port(&asked)).await.map_err(Error::other)?;
+    tokio_tungstenite::client_async_tls(url, stream).await.map(|(socket, _)| socket).map_err(Error::other)
 }
 
 fn message(to: &str, from: &str, what: (&str, Value)) -> tungstenite::Message {
@@ -132,7 +153,7 @@ pub(crate) async fn join_relay(
     relay: &str, machine: &str,
 ) -> std::io::Result<(DuplexStream, tokio::task::AbortHandle)> {
     let me = format!("acp-{}", uuid::Uuid::new_v4().simple());
-    let (socket, _) = tokio_tungstenite::connect_async(named(relay, &me)).await.map_err(std::io::Error::other)?;
+    let socket = reach(named(relay, &me), &Matcher::from_env()).await?;
     let (out, mut outgoing) = mpsc::unbounded_channel();
     let (stream, arrived, carrying) = carried(me, machine.to_string(), out);
     let machine = machine.to_string();
@@ -178,8 +199,8 @@ pub(crate) async fn stand(
     arrived: impl Fn(DuplexStream) + Send + 'static,
 ) {
     loop {
-        match tokio_tungstenite::connect_async(named(&relay, &machine)).await {
-            Ok((socket, _)) => {
+        match reach(named(&relay, &machine), &Matcher::from_env()).await {
+            Ok(socket) => {
                 log::info!("standing at the relay {relay}");
                 let (mut sink, mut messages) = socket.split();
                 let (out, mut outgoing) = mpsc::unbounded_channel();
@@ -237,5 +258,51 @@ pub(crate) async fn stand(
             Err(error) => log::debug!("relay {relay}: {error}"),
         }
         tokio::time::sleep(retry).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_relay_is_come_to_through_the_proxy_named_for_it() {
+        // A relay that says back what it is told.
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_at = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = relay.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let said = socket.next().await.unwrap().unwrap();
+            socket.send(said).await.unwrap();
+        });
+        // A proxy that opens the one tunnel it is asked for, and says where to.
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_at = proxy.local_addr().unwrap();
+        let (asked, was_asked) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut inside, _) = proxy.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(inside.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            let to = head.split(' ').nth(1).unwrap().to_string();
+            let mut outside = TcpStream::connect(&to).await.unwrap();
+            asked.send((head.split(' ').next().unwrap().to_string(), to)).unwrap();
+            inside.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut inside, &mut outside).await;
+        });
+
+        let proxies = Matcher::builder().http(format!("http://{proxy_at}")).build();
+        let mut socket = reach(format!("ws://{relay_at}/v1/ws?device=one"), &proxies).await.unwrap();
+        socket.send(tungstenite::Message::Text("through".into())).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), tungstenite::Message::Text("through".into()));
+        assert_eq!(was_asked.await.unwrap(), ("CONNECT".to_string(), relay_at.to_string()));
+
+        // With no proxy named for the address it is come to directly, where nothing listens any more.
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        assert!(reach(format!("ws://{gone}/v1/ws"), &Matcher::builder().build()).await.is_err());
     }
 }

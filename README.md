@@ -124,6 +124,8 @@ Two machines that do not reach each other, a phone away from the desktop's netwo
 
 The relay is the one ALwith's devices already meet at, named by its whole address, `wss://relay.alwith.ai/v1/ws`. Each side is there under a name, `?device=<name>`, and the relay hands what is sent `to` a name to whoever is there under it. What the two send each other is the TLS they would have spoken directly, a chunk a message, with the same certificate and the same token inside: the relay reads nothing, and whoever takes a machine's name there without its key is met by nobody.
 
+A machine whose way out is a proxy comes to the relay through it: the one `HTTPS_PROXY` names, unless `NO_PROXY` names the relay.
+
 ### A sandbox
 
 A sandbox is a machine with no app: the Runtime program, the agent's adapter and the agent, and whatever starts them. `examples/sandbox.ts` is that last part. It starts the Runtime, has it serve, and writes the line to pair with:
