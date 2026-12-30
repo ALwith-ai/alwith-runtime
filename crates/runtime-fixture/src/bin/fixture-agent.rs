@@ -174,6 +174,8 @@ fn host() {
                 out(said(session, "working"));
                 out(asks(session));
             }
+            // Something of its own beside the protocol, about the machine it runs on.
+            Some("_test/where") => out(result(id, json!({ "home": "/home/of/the/machine" }))),
             Some(_) => {}
             None => {
                 let Some(answered) = id.as_str() else { continue };

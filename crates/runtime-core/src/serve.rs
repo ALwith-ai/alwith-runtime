@@ -375,6 +375,19 @@ impl Runtime {
             }
             _ => {
                 let Some(session_id) = params.get("sessionId").and_then(Value::as_str).map(String::from) else {
+                    // What the agent offers of its own beside the protocol, such as the projects it knows,
+                    // speaks of the whole machine. A connection no root confines is shown the whole machine
+                    // as it is; one that is confined is not.
+                    if method.starts_with('_') && served.grant.roots.is_empty() {
+                        let (runtime, served, method) = (Arc::clone(self), Arc::clone(served), method.to_string());
+                        tokio::spawn(async move {
+                            let outcome = runtime
+                                .acp_request(&served.grant.agent_id, &method, params, None, &served.grant.holder)
+                                .await;
+                            served.answer(id, outcome);
+                        });
+                        return Ok(());
+                    }
                     return Err(ResponseError::new(
                         ResponseError::METHOD_NOT_FOUND,
                         format!("{method} is not offered to another machine"),
@@ -523,6 +536,21 @@ mod tests {
 
         // What belongs to this machine is not offered.
         say(&mut remote, json!({"jsonrpc":"2.0","id":4,"method":"providers/set","params":{"providerId":"main"}})).await;
+        assert_eq!(hear(&mut remote).await["error"]["code"], ResponseError::METHOD_NOT_FOUND);
+    }
+
+    // What the agent offers of its own about the whole machine is asked by a connection that is shown the
+    // whole machine, and not by one confined to a directory.
+    #[tokio::test]
+    async fn what_the_agent_says_of_the_whole_machine_is_for_a_connection_nothing_confines() {
+        let host = host().await;
+        let (mut remote, _served) = connect(&host, "remote");
+        say(&mut remote, json!({"jsonrpc":"2.0","id":1,"method":"_test/where","params":{"asked":true}})).await;
+        assert_eq!(hear(&mut remote).await, json!({"jsonrpc":"2.0","id":1,"result":{"home":"/home/of/the/machine"}}));
+
+        let confined = tempfile::tempdir().unwrap();
+        let (mut remote, _served) = connect_within(&host, "confined", vec![confined.path().to_path_buf()]);
+        say(&mut remote, json!({"jsonrpc":"2.0","id":1,"method":"_test/where","params":{"asked":true}})).await;
         assert_eq!(hear(&mut remote).await["error"]["code"], ResponseError::METHOD_NOT_FOUND);
     }
 
