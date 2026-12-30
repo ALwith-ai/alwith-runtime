@@ -133,7 +133,7 @@ async fn a_running_program_starts_and_stops_serving_acp_when_its_host_says() {
     let (address, fingerprint) = (served["address"].as_str().unwrap(), served["fingerprint"].as_str().unwrap());
     assert_eq!(
         far.call("acpServing", Value::Null).await.unwrap(),
-        json!({ "address": address, "fingerprint": fingerprint, "links": [] })
+        json!({ "address": address, "fingerprint": fingerprint, "links": [], "devices": [] })
     );
     assert!(far.call("acpServe", serve.clone()).await.unwrap_err()["message"].as_str().unwrap().contains("already"));
 
@@ -161,4 +161,58 @@ async fn a_running_program_starts_and_stops_serving_acp_when_its_host_says() {
     let mut again = serve;
     again["identity"] = served["identity"].clone();
     assert_eq!(far.call("acpServe", again).await.unwrap()["fingerprint"], json!(fingerprint));
+}
+
+// Devices are let in one by one, each under a token of its own and each shown as much as the host says. One is
+// taken back without the others noticing: what it holds ends, and its token lets nobody in any more.
+#[tokio::test]
+async fn a_device_is_let_in_by_itself_and_taken_back_by_itself() {
+    let mut far = Program::start(&[], &[]).await;
+    let open = tempfile::tempdir().unwrap();
+    let served = far
+        .call(
+            "acpServe",
+            json!({
+                "address": "127.0.0.1:0", "launch": { "engine": "fake", "provider": "theirs" }, "identity": null,
+                "devices": [{ "name": "phone", "token": "of-the-phone" }],
+            }),
+        )
+        .await
+        .unwrap();
+    let (address, fingerprint) = (served["address"].as_str().unwrap(), served["fingerprint"].as_str().unwrap());
+    let remote =
+        |token: &str| json!({ "url": format!("wss://{address}/acp"), "token": token, "fingerprint": fingerprint });
+    let held =
+        |agent: &str, token: &str| json!({ "agentId": agent, "launch": { "remote": remote(token), "engine": "fake" } });
+    let new = |agent: &str, cwd: &str| json!({ "agentId": agent, "method": "session/new", "params": { "cwd": cwd } });
+
+    // One more is let in while it serves, confined to a directory.
+    far.call("acpAllow", json!({ "name": "tablet", "token": "of-the-tablet", "roots": [open.path()] })).await.unwrap();
+    let mut near = Program::start(&[], &[]).await;
+    near.call("start", held("phone", "of-the-phone")).await.unwrap();
+    near.call("start", held("tablet", "of-the-tablet")).await.unwrap();
+    assert_eq!(near.call("acpRequest", new("phone", "/")).await.unwrap(), json!({ "sessionId": "s1" }));
+    assert!(near.call("acpRequest", new("tablet", "/")).await.is_err());
+    let inside = open.path().to_str().unwrap();
+    assert_eq!(near.call("acpRequest", new("tablet", inside)).await.unwrap(), json!({ "sessionId": "s2" }));
+    assert_eq!(
+        far.call("acpServing", Value::Null).await.unwrap()["devices"],
+        json!([
+            { "links": [{ "link": 1, "connected": true }], "name": "phone" },
+            { "links": [{ "link": 2, "connected": true }], "name": "tablet" },
+        ])
+    );
+
+    // The tablet is taken back. Its agent ends on the other side; the phone's goes on.
+    far.call("acpRevoke", json!({ "name": "tablet" })).await.unwrap();
+    while near.call("agents", Value::Null).await.unwrap().as_array().unwrap().len() != 1 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(near.call("agents", Value::Null).await.unwrap()[0]["agentId"], json!("phone"));
+    assert_eq!(near.call("acpRequest", new("phone", "/")).await.unwrap(), json!({ "sessionId": "s3" }));
+    assert_eq!(far.call("acpServing", Value::Null).await.unwrap()["devices"].as_array().unwrap().len(), 1);
+    // Let in again under another token, it is a device again, and holds nothing of what it held.
+    far.call("acpAllow", json!({ "name": "tablet", "token": "another", "roots": [open.path()] })).await.unwrap();
+    near.call("start", held("tablet", "another")).await.unwrap();
+    assert_eq!(near.call("acpRequest", new("tablet", inside)).await.unwrap(), json!({ "sessionId": "s4" }));
 }

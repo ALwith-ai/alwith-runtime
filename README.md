@@ -116,6 +116,8 @@ A Runtime serves its agent to other machines, and holds the agents other machine
 
 The other side is told one line, `wss://address/acp#token=…&fingerprint=…`, and holds the agent with `start` and `"launch": {"remote": {"url", "token", "fingerprint"}}`.
 
+Devices are let in one by one. `acpServe` takes `devices: [{name, token, roots?}]` beside or in place of the one `token`, `acpAllow {name, token, roots?}` lets one more in while serving, and `acpRevoke {name}` takes one back: its token lets nobody in any more and what it holds ends, while the others go on. A device with `roots` opens and sees sessions in those directories only. `acpServing` says which devices there are and which are connected.
+
 ### A relay
 
 Two machines that do not reach each other, a phone away from the desktop's network, meet at a relay. The serving machine names it in `acpServe` and is there under its fingerprint; the other names it in `remote`, tries the address first each time it connects, and meets the machine at the relay when the address is not reached. While it is met there the address is asked again, and the connection moves back once it answers.

@@ -90,7 +90,10 @@ struct StartParams {
 struct SharedAgent {
     runtime: Arc<Runtime>,
     launcher: Arc<TableLauncher>,
-    token: String,
+    /// The one token that is no device's in particular, when there is one.
+    token: Option<String>,
+    /// The devices let in each under a token of its own, by name.
+    devices: std::sync::Mutex<HashMap<String, Device>>,
     launch: Value,
     roots: Vec<std::path::PathBuf>,
     directory: Option<std::path::PathBuf>,
@@ -100,11 +103,34 @@ struct SharedAgent {
 const SHARED_AGENT: &str = "acp";
 /// Every link of the one token belongs to this peer.
 const SHARED_PEER: &str = "remote";
+/// A device's links belong to the peer of its name, which this stands before.
+const DEVICE_PEER: &str = "device:";
+
+/// One device let in by itself: it is taken back without the others noticing, and may be shown less than they.
+#[derive(Clone, Debug, Deserialize)]
+struct Device {
+    name: String,
+    token: String,
+    /// The directories it is confined to. None: the same as the one token.
+    roots: Option<Vec<std::path::PathBuf>>,
+}
+
+impl SharedAgent {
+    fn devices(&self) -> std::sync::MutexGuard<'_, HashMap<String, Device>> {
+        self.devices.lock().expect("devices lock poisoned")
+    }
+}
 
 #[async_trait]
 impl AcpAccess for SharedAgent {
     fn peer(&self, token: &str) -> Option<String> {
-        (token == self.token).then(|| SHARED_PEER.to_string())
+        if self.token.as_deref() == Some(token) {
+            return Some(SHARED_PEER.to_string());
+        }
+        self.devices()
+            .values()
+            .find(|device| device.token == token)
+            .map(|device| format!("{DEVICE_PEER}{}", device.name))
     }
 
     async fn grant(&self, peer: &str, link: u64, _request: &str) -> Result<AcpGrant, String> {
@@ -114,8 +140,13 @@ impl AcpAccess for SharedAgent {
             let (mut command, metadata) = self.launcher.prepare(SHARED_AGENT, "", self.launch.clone()).await?;
             self.runtime.start(SHARED_AGENT.to_string(), metadata, &mut command).await?;
         }
+        let roots = match peer.strip_prefix(DEVICE_PEER) {
+            // Taken back between the token and here: it is let in no further.
+            Some(name) => self.devices().get(name).ok_or("this device is no longer let in")?.roots.clone(),
+            None => None,
+        };
         Ok(AcpGrant {
-            roots: self.roots.clone(),
+            roots: roots.unwrap_or_else(|| self.roots.clone()),
             directory: self.directory.clone(),
             ..AcpGrant::new(SHARED_AGENT, format!("{peer}:{link}"))
         })
@@ -126,7 +157,11 @@ impl AcpAccess for SharedAgent {
 #[serde(rename_all = "camelCase")]
 struct ServeParams {
     address: SocketAddr,
-    token: String,
+    /// A token that is no device's in particular. Without it only the devices are let in.
+    token: Option<String>,
+    /// The devices let in from the start, each under a token of its own.
+    #[serde(default)]
+    devices: Vec<Device>,
     launch: Value,
     #[serde(default)]
     roots: Vec<std::path::PathBuf>,
@@ -145,6 +180,8 @@ struct Serving {
     stop: oneshot::Sender<()>,
     /// What stands at the relay, when there is one.
     relayed: Option<tokio::task::JoinHandle<()>>,
+    /// Who is let in, which changes while it is served.
+    access: Arc<SharedAgent>,
 }
 
 /// The host's own methods on top of the modules': ACP for other machines, turned on and off while running.
@@ -161,7 +198,7 @@ impl HostExtension {
         if let Some(current) = serving.as_ref() {
             return Err(format!("ACP is already served at {}", current.address));
         }
-        if params.token.is_empty() {
+        if params.token.as_deref() == Some("") || params.devices.iter().any(|device| device.token.is_empty()) {
             return Err("token must not be empty".into());
         }
         let identity = match params.identity {
@@ -173,13 +210,21 @@ impl HostExtension {
             runtime: Arc::clone(&self.runtime),
             launcher: Arc::clone(&self.launcher),
             token: params.token,
+            devices: std::sync::Mutex::new(
+                params.devices.into_iter().map(|device| (device.name.clone(), device)).collect(),
+            ),
             launch: params.launch,
             roots: params.roots,
             directory: params.directory,
             starting: tokio::sync::Mutex::new(()),
         });
-        let entry =
-            AcpEntry::new(Arc::clone(&self.runtime), access, LINK_OUTBOX_BYTES, LINK_ABANDONED_AFTER, ACP_KEEPALIVE);
+        let entry = AcpEntry::new(
+            Arc::clone(&self.runtime),
+            access.clone(),
+            LINK_OUTBOX_BYTES,
+            LINK_ABANDONED_AFTER,
+            ACP_KEEPALIVE,
+        );
         let listener =
             TcpListener::bind(params.address).await.map_err(|error| format!("{}: {error}", params.address))?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
@@ -190,7 +235,7 @@ impl HostExtension {
             Some(relay) => Some(tokio::spawn(entry.clone().serve_relayed(relay, &identity)?)),
             None => None,
         };
-        *serving = Some(Serving { address, fingerprint: fingerprint.clone(), entry, stop, relayed });
+        *serving = Some(Serving { address, fingerprint: fingerprint.clone(), entry, stop, relayed, access });
         Ok(json!({ "address": address.to_string(), "fingerprint": fingerprint, "identity": identity }))
     }
 
@@ -213,13 +258,50 @@ impl HostExtension {
         let serving = self.serving.lock().await;
         let Some(serving) = serving.as_ref() else { return Value::Null };
         let hosted = serving.entry.links();
-        let mut links: Vec<u64> = hosted.links(SHARED_PEER);
-        links.sort_unstable();
-        let links: Vec<Value> = links
+        let links = |peer: &str| -> Vec<Value> {
+            let mut links: Vec<u64> = hosted.links(peer);
+            links.sort_unstable();
+            links
+                .into_iter()
+                .filter_map(|link| Some(json!({ "link": link, "connected": hosted.is_connected(peer, link)? })))
+                .collect()
+        };
+        let mut devices: Vec<String> = serving.access.devices().keys().cloned().collect();
+        devices.sort_unstable();
+        let devices: Vec<Value> = devices
             .into_iter()
-            .filter_map(|link| Some(json!({ "link": link, "connected": hosted.is_connected(SHARED_PEER, link)? })))
+            .map(|name| json!({ "links": links(&format!("{DEVICE_PEER}{name}")), "name": name }))
             .collect();
-        json!({ "address": serving.address.to_string(), "fingerprint": serving.fingerprint, "links": links })
+        json!({
+            "address": serving.address.to_string(),
+            "fingerprint": serving.fingerprint,
+            "links": links(SHARED_PEER),
+            "devices": devices,
+        })
+    }
+
+    /// Lets one more device in while serving. One of that name is let in anew: what it held under the token
+    /// it had ends.
+    async fn allow(&self, device: Device) -> Result<Value, String> {
+        let serving = self.serving.lock().await;
+        let serving = serving.as_ref().ok_or("ACP is not served")?;
+        if device.token.is_empty() {
+            return Err("token must not be empty".into());
+        }
+        let name = device.name.clone();
+        if serving.access.devices().insert(name.clone(), device).is_some() {
+            serving.entry.links().end_of(&format!("{DEVICE_PEER}{name}"));
+        }
+        Ok(Value::Null)
+    }
+
+    /// Takes a device back: its token lets nobody in any more, and what it holds ends. The others go on.
+    async fn revoke(&self, name: &str) -> Result<Value, String> {
+        let serving = self.serving.lock().await;
+        let serving = serving.as_ref().ok_or("ACP is not served")?;
+        serving.access.devices().remove(name);
+        serving.entry.links().end_of(&format!("{DEVICE_PEER}{name}"));
+        Ok(Value::Null)
     }
 }
 
@@ -238,6 +320,17 @@ impl Extension for HostExtension {
                 self.serve(params).await.map(Some).map_err(ResponseError::runtime)
             }
             "acpStop" => self.stop().await.map(Some).map_err(ResponseError::runtime),
+            "acpAllow" => {
+                let device = serde_json::from_value(params).map_err(ResponseError::invalid_params)?;
+                self.allow(device).await.map(Some).map_err(ResponseError::runtime)
+            }
+            "acpRevoke" => {
+                let name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ResponseError::invalid_params("missing name"))?;
+                self.revoke(name).await.map(Some).map_err(ResponseError::runtime)
+            }
             "acpServing" => Ok(Some(self.status().await)),
             _ => self.modules.call(owner_id, connection, method, params).await,
         }
@@ -476,7 +569,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let access = Arc::new(SharedAgent {
             runtime: Arc::clone(&runtime),
             launcher: Arc::clone(&launcher),
-            token: required("ALWITH_RUNTIME_ACP_TOKEN"),
+            token: Some(required("ALWITH_RUNTIME_ACP_TOKEN")),
+            devices: std::sync::Mutex::new(HashMap::new()),
             launch: serde_json::from_str(&required("ALWITH_RUNTIME_ACP_LAUNCH"))?,
             roots: match env::var("ALWITH_RUNTIME_ACP_ROOTS") {
                 Ok(roots) => serde_json::from_str(&roots)?,

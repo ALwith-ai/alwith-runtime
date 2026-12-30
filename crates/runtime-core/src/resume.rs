@@ -305,6 +305,16 @@ impl LinkHost {
         links.get(&(peer.to_string(), link)).map(|hosted| *hosted.connected.borrow())
     }
 
+    /// Ends the links of this peer, as each one's own side: it hears of it on its connections, or the next time
+    /// it brings one.
+    pub fn end_of(&self, peer: &str) {
+        for ((owner, _), hosted) in self.links.lock().expect("links lock poisoned").iter() {
+            if owner == peer {
+                hosted.end.send_replace(true);
+            }
+        }
+    }
+
     /// Ends every link here, as each one's own side: the other sides hear of it on their connections, or the
     /// next time they bring one.
     pub fn end_all(&self) {
