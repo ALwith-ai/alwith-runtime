@@ -221,3 +221,18 @@ async fn a_device_is_let_in_by_itself_and_taken_back_by_itself() {
     near.call("start", held("tablet", "another")).await.unwrap();
     assert_eq!(near.call("acpRequest", new("tablet", inside)).await.unwrap(), json!({ "sessionId": "s4" }));
 }
+
+// Told to end by a signal, the program ends although its host still holds its input open: a supervisor that
+// stops it is not kept waiting, and a container it runs in is not killed after a grace period.
+#[cfg(unix)]
+#[tokio::test]
+async fn told_to_end_it_ends_while_its_host_still_holds_its_input() {
+    let mut program = Program::start(&[], &[]).await;
+    assert_eq!(program.call("acpServing", Value::Null).await.unwrap(), Value::Null);
+    let pid = program._child.id().expect("the program runs") as libc::pid_t;
+    // SAFETY: the signal goes to the child this test started and still holds.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let ended = tokio::time::timeout(Duration::from_secs(5), program._child.wait()).await;
+    assert!(ended.expect("it ends without its input being closed").unwrap().success());
+    drop(program.stdin);
+}

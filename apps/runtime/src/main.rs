@@ -522,8 +522,16 @@ fn parse_listen(args: &[String]) -> Result<Listen, String> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let outcome = runtime.block_on(run());
+    // Everything that had to end has ended by now. What is left is the thread reading the input, which waits
+    // for a line that a host still holding the pipe open never sends: the program does not wait for it.
+    runtime.shutdown_background();
+    outcome
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args: Vec<String> = env::args().skip(1).collect();
     if args == ["--export-protocol", "rust"] {
